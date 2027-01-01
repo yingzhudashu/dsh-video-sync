@@ -13,6 +13,8 @@ The main design goal is a **restart-free handoff**: installing or updating the p
 - **Safe handoff**: `from-server` refuses to overwrite a target session that is live in the local DSH process.
 - **HMR-friendly**: plugin install/update is a profile recomposition. With the base profile's HMR enabled, no DSH process restart is needed.
 - **Optional automatic local-to-server sync**: after the target local session goes idle, and on a configurable timer as a fallback. Off by default; it never auto-pulls and skips while the local target is running.
+- **Relocatable file links**: when a session moves between the local and server workspaces, recorded workspace paths are rewritten in both directions (Markdown links/images, `present` deliverables, tool result paths and tool arguments). The session header `cwd` and the file links stay consistent.
+- **Built-in video preview** in the Sidebar for `.mp4`, `.m4v`, `.webm`, `.mov`, `.ogv` and `.ogg`, in both Desktop and Web, using an authenticated range-capable `/api/video` route.
 - Small dependency footprint: Node.js built-ins only; server manifest uses Python 3.
 - Portable unit tests and a GitHub Actions workflow.
 
@@ -92,6 +94,25 @@ Guards:
 
 `/video-sync status` shows whether auto sync is enabled, whether the target is running/syncing, the last success time, and the last error.
 
+## File links after sync
+
+DSH stores file links and `present` deliverables as absolute paths. Moving only the session header `cwd` leaves those links pointing at the old machine, which makes the document preview show “File not found. It may have been moved or deleted.”
+
+The sync now rewrites every absolute path under the workspace root in the session log:
+
+- Markdown links and images (`[label](<D:/...>)`, `![alt](<...>)`);
+- `deliverables/presented` file paths;
+- `<path>...</path>` tool result headers;
+- paths embedded in tool-call arguments and other event strings.
+
+The mapping is bidirectional: local → server uses `localRoot → serverRoot`, and server → local uses the reverse. Paths outside the workspace (temporary files, unrelated user directories, elided links such as `D:/...`) are not rewritten and may still be unavailable on the other host. Changed-file review cards are Host-memory snapshots and do not survive a Host restart; this is a DSH limitation rather than a path mapping failure.
+
+## Video preview
+
+Open a video file from a Markdown link, `present` card or file tree; the Sidebar selects the video renderer. The Host registers an authenticated `GET|HEAD /api/video?path=<absolute path>` route with byte-range support, and the Client renders a native `<video controls>` element. This works in both the Desktop `dsh-app://app` page and the Web deployment.
+
+Supported extensions: `.mp4`, `.m4v`, `.webm`, `.mov`, `.ogv`, `.ogg`. Playback still depends on the browser's codecs (H.264/AAC in MP4 and VP8/VP9 in WebM are the most compatible; `.mov` and some `.mp4` codecs may not play). MKV/AVI are not claimed by the renderer. Use **Open with** to launch the system player when the browser cannot decode a file.
+
 ## Restart and refresh behavior
 
 - **Server DSH:** no restart for plugin installation, plugin updates, or session import. The server plugin uses the in-process workspace registry. Verify with `systemctl show deepseekharness.service -p MainPID -p NRestarts`.
@@ -155,7 +176,7 @@ npm test
 npm run check
 ```
 
-The unit tests cover manifest hashing/diffing, empty-directory handling, session frame remapping, live-session refusal, auto-sync triggers/guards/timers and plugin command registration. The GitHub Actions workflow runs the same tests on Node.js 24.
+The unit tests cover manifest hashing/diffing, empty-directory handling, session frame/path remapping, live-session refusal, auto-sync triggers/guards/timers, video range serving, Client renderer registration and plugin command registration. The GitHub Actions workflow runs the same tests on Node.js 24.
 
 Manual integration tests against a real server are described in [docs/USAGE.md](docs/USAGE.md#测试).
 

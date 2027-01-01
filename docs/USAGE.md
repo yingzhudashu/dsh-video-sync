@@ -165,6 +165,31 @@ C:\Users\<you>\Documents\dsh-video-sync
 
 `/video-sync status` 会显示 `auto sync: enabled/disabled`、目标是否 running/syncing、上次成功时间和上次错误。
 
+## 文件链接修复
+
+DSH 会把 Markdown 链接、图片和 `present` 交付文件记录为绝对路径。只同步会话 header 的 `cwd` 时，这些路径仍指向旧机器，预览会显示“File not found. It may have been moved or deleted.”。
+
+现在同步会同时改写会话日志中所有属于工作区根目录的绝对路径：
+
+- Markdown 链接和图片（`[说明](<D:/...>)`、`![说明](<...>)`）；
+- `deliverables/presented` 的交付文件路径；
+- 工具结果里的 `<path>...</path>`；
+- 工具调用参数及其他事件字符串中的路径。
+
+映射是双向的：本地→服务器使用 `localRoot → serverRoot`，服务器→本地使用反向映射。工作区之外的路径（临时目录、无关用户目录、`D:/...` 这类被省略的展示链接）不会被改写，在另一端可能仍然不可用。
+
+另外，每轮的“改动文件”卡片依赖 Host 内存中的快照，Host 重启或跨机同步后本来就不会重现；这不是路径改写失败。已交付文件和 Markdown 链接会正常恢复。
+
+## 视频预览
+
+在文件树、Markdown 链接或 `present` 卡片中打开视频文件时，右侧 Sidebar 会使用视频渲染器。Host 注册经过鉴权的 `GET|HEAD /api/video?path=<绝对路径>` 路由并支持字节范围请求；Client 使用浏览器原生 `<video controls>` 播放。桌面端 `dsh-app://app` 页面和服务器网页版都使用同一套路由。
+
+支持的扩展名：`.mp4`、`.m4v`、`.webm`、`.mov`、`.ogv`、`.ogg`。
+
+播放能力仍取决于浏览器支持的编码：MP4 的 H.264/AAC 和 WebM 的 VP8/VP9 兼容性最好；部分 `.mov` 或特殊编码的 `.mp4` 可能无法在浏览器中播放。MKV/AVI 不会被该渲染器认领。无法解码时，使用“打开方式”交给系统播放器。
+
+该路由只读取视频文件，要求登录态；不改变工作区文件，也不会上传文件到外部服务。桌面端和服务器网页版都需要刷新一次页面，让新的 Client 渲染器生效。
+
 ## 推荐流程（交替式单写者）
 
 同一会话同一时间只在一端继续运行。
@@ -220,6 +245,8 @@ GitHub Actions 会在 Node.js 24 上运行相同测试。
   - live 目标会话会被拒绝覆盖；
 - 排除的配音/模型/试听目录、`output/`、`tmp/archive/` 均未出现在服务器同步目录。
 - 自动同步单元测试覆盖：回合结束触发、running 时跳过、session flush 防抖、15 分钟定时兜底、并发/跳过结果、dispose 清理。
+- 文件链接修复：服务器会话中旧的本机完整路径为 0；`present` 交付路径和 Markdown 链接已改写为服务器工作区路径。
+- 视频预览：Client 视频渲染器在本地页面注册为 active；Range/HEAD/206/416 路由测试通过。
 
 ## 故障排查
 

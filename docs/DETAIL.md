@@ -11,6 +11,8 @@
 | `lib/session.js` | 查找本地/服务器会话文件；扫描 zstd frames；只重写 header frame |
 | `lib/manifest.js` | 排除规则、本地/远端 manifest、SHA-256、差异比较、服务器 Python 脚本生成 |
 | `lib/auto-sync.js` | 可选自动同步：会话 idle / session flush 触发、定时兜底、并发与 running 保护 |
+| `lib/video-route.js` | 鉴权 `/api/video` 路由：Range/HEAD/206/416、分块读取、视频 MIME |
+| `client.js` | Client 文档预览渲染器：`<video controls>`、`/api/video` URL、本地化文案 |
 | `test/*.test.js` | Node 内置测试运行器的单元测试 |
 
 ## 会话文件重映射
@@ -21,9 +23,10 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 2. 解压第一个 frame，确认它是仅含一行 header 的 frame；
 3. 校验 header `type === 'session'` 和可选的 `expectedId`；
 4. 修改 header 的 `cwd`（以及可选的 `id`）；
-5. 重新压缩第一个 frame，后续 frame 原样拼接。
+5. 有路径映射时，解析每个 frame 的 JSON 事件并递归改写字符串中的工作区绝对路径；重新压缩每个 frame；
+6. 无路径映射时保持原行为：只重压缩第一个 frame，后续 frame 原样拼接。
 
-因此不会重写会话事件，也不会丢失历史。`from-server` 会校验 header id 与配置一致；测试覆盖 header 重写、id 不匹配拒绝、后续 frame 字节不变和复制时改 id。
+路径映射覆盖 Markdown 链接/图片、`present` 交付路径、`<path>` 工具结果和工具参数；本地→服务器和服务器→本地都做。映射器支持 Windows/POSIX 分隔符、大小写不敏感的 Windows 根、Markdown `<...>` 中的空格路径和 `#L` 锚点。工作区外路径不改写。`from-server` 会校验 header id 与配置一致；测试覆盖 header 重写、id 不匹配拒绝、后续 frame 字节不变（无映射）、路径改写和复制时改 id。
 
 ## 增量文件同步
 
@@ -74,6 +77,15 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 
 `/video-sync status` 会展示自动同步启用状态、目标 running/syncing、上次成功时间和上次错误。
 
+## 视频预览
+
+- Host 端 `applyVideoRoute` 在 `ctx.connection.fetch` 注册 `/api/video`，使用 `ctx.fs.resolve/stat/readByteRange` 分块读取；
+- 支持 `Range: bytes=start-end`、`start-`、`-suffix`，返回 206 与 `Content-Range`；HEAD 只返回头；无效/越界范围返回 416；
+- 支持 `mp4`、`m4v`、`webm`、`mov`、`ogv`、`ogg`；仅提供这些视频类型；
+- Client 端注册 `documentPreviews` 渲染器，`loading: 'renderer'`；从 `dsh-resource://file/session/...` 地址解析绝对路径，构造 `new URL('api/video?path=...', document.baseURI)`；
+- 视频元素使用浏览器原生 `<video controls preload="metadata">`，播放时由浏览器发起 Range 请求；成功后调用 `content.loaded(version)`，失败调用 `content.failed()`；
+- 桌面端 `dsh-app://app/api/video` 与 Web 部署共用该路由和渲染器；浏览器编码支持决定最终能否播放。
+
 ## 安全与失败处理
 
 - SSH 命令中的路径使用 shell 单引号转义。
@@ -104,5 +116,8 @@ DSH base profile 启用 HMR 时：
 - 插件版本一致、本地命令注册、服务器模式命令注册与进程内 attach；
 - live 会话拒绝覆盖（由手动集成测试覆盖）；
 - 自动同步：默认关闭、idle 触发、running 跳过、session flush 防抖、定时兜底、skipped 结果、dispose 清理。
+- 视频路由：MIME、Range 解析、200/206/416、HEAD、缺失/非视频/相对路径；
+- Client 渲染器注册：扩展名、renderer 模式、slot 组件；
+- 路径映射：本地/服务器双向、Markdown/工具/交付路径、空格与锚点、整份会话 frame 改写。
 
 真实 SSH/DSH 集成验证记录见仓库根目录的发布记录和 `docs/USAGE.md`。

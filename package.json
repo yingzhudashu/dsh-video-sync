@@ -1,6 +1,6 @@
 {
   "name": "@local/video-generator-sync",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
   "type": "module",
   "description": "Synchronize the VideoGenerator workspace and its DSH session between the local desktop and the server without restarting the server DSH process.",
@@ -21,10 +21,11 @@
   ],
   "scripts": {
     "test": "node --test",
-    "check": "node --check index.js && node --check lib/config.js && node --check lib/session.js && node --check lib/manifest.js && node --check lib/auto-sync.js"
+    "check": "node --check index.js && node --check client.js && node --check lib/config.js && node --check lib/session.js && node --check lib/manifest.js && node --check lib/auto-sync.js && node --check lib/video-route.js"
   },
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
@@ -32,6 +33,14 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar-documentpreview",
+        "@deepseek-ai/dsh-client-locale"
+      ]
     }
   },
   "engines": {
@@ -40,6 +49,7 @@
   },
   "files": [
     "index.js",
+    "client.js",
     "lib",
     "cordis.patch.yml",
     "locale/*.json",

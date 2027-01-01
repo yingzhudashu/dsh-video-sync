@@ -4,7 +4,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { scanZstdFrames, remapSession, localSessionFile, remoteSessionFile } from '../lib/session.js';
+import {
+  scanZstdFrames,
+  remapSession,
+  localSessionFile,
+  remoteSessionFile,
+  pathMappingsFor,
+  compilePathMappings,
+  mapPathString,
+} from '../lib/session.js';
 
 function frame(text) {
   return zlib.zstdCompressSync(Buffer.from(`${text}\n`, 'utf8'), {
@@ -97,5 +105,67 @@ test('session path helpers use the configured roots', () => {
     if (previous === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = previous;
     fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+const LOCAL_CFG = {
+  localRoot: 'D:\\AIhub\\VideoGenerator',
+  localCwd: 'D:\\AIhub\\VideoGenerator',
+  serverRoot: '/var/lib/deepseekharness/视频制作',
+  serverCwd: '/var/lib/deepseekharness/视频制作',
+};
+
+test('path mappings rewrite Markdown, tool and deliverable paths in both directions', () => {
+  const toServer = compilePathMappings(pathMappingsFor(LOCAL_CFG, 'to-server'));
+  const localStrings = [
+    '[方案](<D:/AIhub/VideoGenerator/projects/time-race/02_story/REBOOT.md#L3>)',
+    '[带空格](<D:/AIhub/VideoGenerator/projects/time-race/my file.md>)',
+    '<path>D:\\AIhub\\VideoGenerator\\TASK.md</path>',
+    'deliverable D:\\AIhub\\VideoGenerator\\projects\\time-race\\06_delivery\\preview.mp4',
+    'outside C:\\Users\\16785\\Documents\\other.md stays',
+  ];
+  const serverStrings = localStrings.map((value) => mapPathString(value, toServer));
+  assert.equal(serverStrings[0], '[方案](</var/lib/deepseekharness/视频制作/projects/time-race/02_story/REBOOT.md#L3>)');
+  assert.equal(serverStrings[1], '[带空格](</var/lib/deepseekharness/视频制作/projects/time-race/my file.md>)');
+  assert.equal(serverStrings[2], '<path>/var/lib/deepseekharness/视频制作/TASK.md</path>');
+  assert.equal(serverStrings[3], 'deliverable /var/lib/deepseekharness/视频制作/projects/time-race/06_delivery/preview.mp4');
+  assert.equal(serverStrings[4], 'outside C:\\Users\\16785\\Documents\\other.md stays');
+
+  const toLocal = compilePathMappings(pathMappingsFor(LOCAL_CFG, 'from-server'));
+  assert.equal(
+    mapPathString(serverStrings[0], toLocal),
+    '[方案](<D:\\AIhub\\VideoGenerator\\projects\\time-race\\02_story\\REBOOT.md#L3>)',
+  );
+  assert.equal(
+    mapPathString(serverStrings[2], toLocal),
+    '<path>D:\\AIhub\\VideoGenerator\\TASK.md</path>',
+  );
+});
+
+test('remapSession rewrites paths in every event frame when mappings are supplied', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-video-sync-session-'));
+  try {
+    const { buffer } = makeSession();
+    const source = path.join(dir, 'source.zstd');
+    const target = path.join(dir, 'target.zstd');
+    const event = {
+      type: 'deliverables/presented',
+      seq: 1,
+      data: { files: [{ path: 'D:\\AIhub\\VideoGenerator\\projects\\x\\a.md', description: 'x' }] },
+    };
+    const tool = { type: 'tool/result', seq: 2, data: { text: '[x](<D:/AIhub/VideoGenerator/projects/x/a.md>)' } };
+    fs.writeFileSync(source, Buffer.concat([buffer, frame(JSON.stringify(event)), frame(JSON.stringify(tool))]));
+    const result = remapSession(source, target, '/var/lib/deepseekharness/视频制作', {
+      expectedId: 'session-test',
+      pathMappings: pathMappingsFor(LOCAL_CFG, 'to-server'),
+    });
+    assert.ok(result.replacedPaths >= 2);
+    const out = fs.readFileSync(target);
+    const frames = scanZstdFrames(out);
+    const text = frames.map((f) => zlib.zstdDecompressSync(out.subarray(f.start, f.end)).toString('utf8')).join('');
+    assert.match(text, /\/var\/lib\/deepseekharness\/视频制作\/projects\/x\/a\.md/);
+    assert.doesNotMatch(text, /D:[\\/]AIhub[\\/]VideoGenerator/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

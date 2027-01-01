@@ -9,12 +9,17 @@ function makeCtx(services = {}) {
   const commands = new Map();
   const disposers = [];
   const handlers = new Map();
+  const defaults = {
+    connection: { fetch: { register() { return () => {}; } } },
+    fs: { resolve: async () => ({}), stat: async () => undefined, readByteRange: async () => new Uint8Array() },
+  };
+  const allServices = { ...defaults, ...services };
   return {
     commands,
     disposers,
     handlers,
     ctx: {
-      get(key) { return services[key]; },
+      get(key) { return allServices[key]; },
       on(event, handler) {
         if (!handlers.has(event)) handlers.set(event, new Set());
         handlers.get(event).add(handler);
@@ -39,7 +44,7 @@ test('plugin manifest version matches the runtime version', () => {
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(pkg.version, VERSION);
   assert.equal(name, 'video-generator-sync');
-  assert.deepEqual(inject, ['commands']);
+  assert.deepEqual(inject, ['commands', 'connection', 'fs']);
 });
 
 test('local mode registers the slash command and validates usage', async () => {
@@ -99,7 +104,7 @@ test('server mode registers the command and attaches a delivered session in-proc
     assert.deepEqual(workspace.sessionIds, [sessionId]);
     const status = await command.handler({ rawInput: 'status', agent: {}, attachments: [] });
     assert.match(status.text, /attached: yes/);
-    assert.match(status.text, /plugin: @local\/video-generator-sync 1\.2\.0/);
+    assert.match(status.text, /plugin: @local\/video-generator-sync 1\.3\.0/);
   } finally {
     for (const dispose of disposers.reverse()) dispose();
     fs.rmSync(root, { recursive: true, force: true });

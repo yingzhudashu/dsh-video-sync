@@ -5,8 +5,9 @@ import crypto from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { pipeline } from 'node:stream/promises';
 import { VERSION, TAR, configOf } from './lib/config.js';
-import { localSessionFile, remoteSessionFile, remapSession } from './lib/session.js';
+import { localSessionFile, remoteSessionFile, remapSession, pathMappingsFor } from './lib/session.js';
 import { installAutoSync } from './lib/auto-sync.js';
+import { applyVideoRoute } from './lib/video-route.js';
 import {
   selectedLocalPaths,
   buildLocalManifest,
@@ -18,7 +19,7 @@ import {
 } from './lib/manifest.js';
 
 export const name = 'video-generator-sync';
-export const inject = ['commands'];
+export const inject = ['commands', 'connection', 'fs'];
 export { VERSION };
 export { buildLocalArchive };
 
@@ -248,7 +249,10 @@ async function syncToServer(ctx, cfg) {
       const mismatch = diffLocal(localManifest, verified);
       if (mismatch.length) throw new Error(mismatchMessage('server verification failed', mismatch));
     }
-    remapSession(sessionSource, remapped, cfg.serverCwd, { expectedId: cfg.sessionId });
+    remapSession(sessionSource, remapped, cfg.serverCwd, {
+      expectedId: cfg.sessionId,
+      pathMappings: pathMappingsFor(cfg, 'to-server'),
+    });
     scp(cfg.server, remapped, remoteSession);
     const sessionDir = path.posix.dirname(remoteSessionFile(cfg));
     ssh(cfg.server, `sudo -n install -d -o deepseekharness -g deepseekharness -m 700 ${shellQuote(sessionDir)} && sudo -n install -o deepseekharness -g deepseekharness -m 600 ${shellQuote(remoteSession)} ${shellQuote(remoteSessionFile(cfg))}`);
@@ -309,7 +313,10 @@ async function syncFromServer(ctx, cfg) {
     }
     await downloadRemoteFile(cfg.server, remoteSession, localRemapped);
     const target = localSessionFile(cfg);
-    remapSession(localRemapped, localRemapped, cfg.localCwd, { expectedId: cfg.sessionId });
+    remapSession(localRemapped, localRemapped, cfg.localCwd, {
+      expectedId: cfg.sessionId,
+      pathMappings: pathMappingsFor(cfg, 'from-server'),
+    });
     fs.copyFileSync(target, `${target}.bak`);
     fs.copyFileSync(localRemapped, target);
     const registry = ctx.get?.('workspaceRegistry');
@@ -465,6 +472,7 @@ function applyServer(ctx, cfg) {
 
 export function apply(ctx, config) {
   const cfg = configOf(config);
+  applyVideoRoute(ctx, log);
   if (cfg.mode === 'server') applyServer(ctx, cfg);
   else applyLocal(ctx, cfg);
 }
