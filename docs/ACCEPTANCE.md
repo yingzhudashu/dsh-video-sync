@@ -126,16 +126,17 @@
 - 增量归档对非 ASCII/含空格路径直接传参，ASCII 路径走列表文件；非 ASCII 路径过多时回退全量 tar。
 - 新增 `logToFile` 可选诊断日志（本地 profile 已开启，写入 `<localRoot>/.dsh-sync/plugin.log`）。
 
-### 真实验收结果（2027-01-01 17:50–17:53）
+### 真实验收结果（2027-01-01 17:50–18:05）
 
 - 本地插件重载到 `1.6.0` 后，启动补同步自动运行；服务器 ack 连续成功：
   - `09:50:56Z` `ok: true, replaced: true`；
   - `09:51:22Z` `ok: true, replaced: true`；
   - `09:53:00Z` `ok: true, replaced: true`。
-- 服务器主目标会话文件从 3,036,777 字节（11:57）更新到 6,976,474 字节（17:53）；快照包含最新 `turn/step` 事件（抽查 frame 为 `step/start`、`assistant/message`、`job/registered`，seq 5898）。
+  - 最新 ack `10:05:36Z` 仍为 `ok: true, replaced: true`。
+- 服务器主目标会话文件从 3,036,777 字节（11:57）更新到 7,105,230 字节（18:05）；快照包含最新 `turn/step` 事件（抽查 frame 为 `step/start`、`assistant/message`、`job/registered`，seq 5898）。
 - 本地与服务器 manifest 复核：**剩余差异 0 个文件**；“与时间赛跑”的 `projects/time-race-across-stories` 与 `tmp/time-race-review-20270101` 均已追平，服务器项目文件最新时间从 11:29 推进到 16:53。
 - 本地插件日志连续记录 `auto sync complete session-flush` / `follow-up` / `cooldown`，运行中每约 30 秒同步一次。
-- 文件快速生成期间出现过短暂的 `server verification failed`（上传过程中本地文件又变化），下一轮自动追平；17:59 最终复核剩余差异 0 个文件。
+- 文件快速生成期间出现过短暂的 `server verification failed`（上传过程中本地文件又变化），下一轮自动追平；17:59 复核剩余差异 0 个文件，18:03 之后本地继续生成新帧，服务器按约 30 秒周期持续追平。
 - 服务器“测试”工作区在 17:16 出现一个用户创建的会话 `session-4af78c0f-e0bf-4180-8821-24d609a1c07b`，不属于清理范围，已保留；“视频制作”仍只有主目标会话。
 - 服务器服务 `active`，MainPID `3468564`，`NRestarts=0`；未因 v1.6.0 重启服务器 DSH。
 - 清理了本地诊断/失败重试遗留的临时归档约 9.85 GB。
