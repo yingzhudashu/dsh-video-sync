@@ -1024,6 +1024,7 @@ function handoffUsage(role) {
     '/handoff result <taskId>',
     '/handoff run <taskId>',
     '/handoff retry <taskId>',
+    '/handoff cancel <taskId>',
   ];
   if (role === 'local') return [...common, '/handoff pull', '/handoff push'].join('\n');
   return [...common, '/handoff resend <taskId>', '/handoff prune-signals'].join('\n');
@@ -1072,6 +1073,25 @@ export async function handleLocalHandoffCommand({ cfg, handoff, invocation, log 
       if (!arg) throw new Error(`Usage: /handoff ${action} <taskId>`);
       const started = await handoff.executor.runTask(arg, { force: true });
       return { kind: 'success', text: `handoff task started: ${started.task.taskId}\nsession: ${started.sessionId || '(pending)'}\nThe task session is dedicated to this task and does not overwrite the main synchronized session.` };
+    }
+    if (action === 'cancel') {
+      if (!arg) throw new Error('Usage: /handoff cancel <taskId>');
+      const found = findHandoffTask(cfg.localRoot, arg);
+      if (!found) throw new Error(`task not found: ${arg}`);
+      if (found.spool === 'server-to-local') {
+        if (!handoff?.executor) throw new Error('handoff executor is unavailable');
+        const canceled = await handoff.executor.cancelTask(arg);
+        return { kind: 'success', text: `handoff task canceled: ${canceled.task.taskId}\nsession: ${canceled.sessionId || '(none)'}` };
+      }
+      const requestId = `cancel-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+      const remoteDir = path.posix.join(cfg.serverRoot, '.dsh-sync', 'cancel');
+      const remotePath = path.posix.join(remoteDir, `${requestId}.json`);
+      const payload = JSON.stringify({ taskId: safeTaskId(arg), reason: 'canceled from local' });
+      execFileSync('ssh', [
+        cfg.server,
+        `sudo -n -u deepseekharness mkdir -p ${shellQuote(remoteDir)} && sudo -n -u deepseekharness tee ${shellQuote(remotePath)} >/dev/null`,
+      ], { input: payload, encoding: 'utf8' });
+      return { kind: 'success', text: `cancel request sent to server: ${requestId}\nThe server executor will process it on its next scan.` };
     }
     if (action === 'pull') {
       if (!handoff?.poller) throw new Error('handoff poller is unavailable');
@@ -1131,6 +1151,12 @@ export async function handleServerHandoffCommand({ cfg, handoff, invocation, log
       if (!arg) throw new Error(`Usage: /handoff ${action} <taskId>`);
       const started = await handoff.executor.runTask(arg, { force: true });
       return { kind: 'success', text: `handoff task started: ${started.task.taskId}\nsession: ${started.sessionId || '(pending)'}\nThe task session is dedicated to this task and does not overwrite the main synchronized session.` };
+    }
+    if (action === 'cancel') {
+      if (!handoff?.executor) throw new Error('handoff executor is unavailable');
+      if (!arg) throw new Error('Usage: /handoff cancel <taskId>');
+      const canceled = await handoff.executor.cancelTask(arg);
+      return { kind: 'success', text: `handoff task canceled: ${canceled.task.taskId}\nsession: ${canceled.sessionId || '(none)'}` };
     }
     if (action === 'resend') {
       if (!arg) throw new Error('Usage: /handoff resend <taskId>');
@@ -1307,7 +1333,7 @@ function applyLocal(ctx, cfg) {
   ctx.effect(() => ctx.commands.register({
     name: 'handoff',
     description: 'Send, inspect, and execute tasks handed off between local DSH and the server',
-    input: { hint: '[send|list|status|result|run|retry|pull|push]' },
+    input: { hint: '[send|list|status|result|run|retry|cancel|pull|push]' },
     handler: async (invocation) => handleLocalHandoffCommand({ cfg, handoff, invocation, log }),
   }));
 }
@@ -1404,7 +1430,7 @@ function applyServer(ctx, cfg) {
   ctx.effect(() => ctx.commands.register({
     name: 'handoff',
     description: 'Send, inspect, and execute tasks handed off between the server and local DSH',
-    input: { hint: '[send|list|status|result|run|retry|resend|prune-signals]' },
+    input: { hint: '[send|list|status|result|run|retry|cancel|resend|prune-signals]' },
     handler: async (invocation) => handleServerHandoffCommand({ cfg, handoff, invocation, log }),
   }));
 }

@@ -110,7 +110,8 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 - 执行器创建任务会话后：
   - 调用 `permissionPresets.setPreset({sessionId, preset})`（默认 `danger-full-access`）；
   - 调用 `approval.setPolicy(agent, 'ask')`；
-  - 在 `approval/request` 监听器中只对当前任务会话返回 `allowed-once`，其他会话继续 `next()`；
+  - 在 `agent.ctx` 注册 `approval/request` 监听器，并以 `{ global: true, prepend: true }` 在插件上下文注册全局监听器；只对当前任务会话返回 `allowed-once`，其他会话继续 `next()`；
+  - `global` 绕过 agent 作用域过滤，`prepend` 让监听器排在客户端审批转发器之前；两者缺一，任务可能卡在 `approval/asked`；
   - 任务结束或会话释放后从自动放行集合移除。
 
 ### 任务会话
@@ -121,6 +122,8 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 - 不移动、不覆盖主同步会话；任务会话独立出现在工作区。
 - 完成检测：`agent/status`（running→idle）与 `session/event`（`turn/end`）共同驱动，回合结束后延迟落盘；`blocked` 回合不立即结束，由超时兜底。
 - 超时：取消任务会话并写 `failed`；`agent/disposed` 也会触发收尾。
+- 重载恢复：启动扫描时从 `state/` 重新接管 `running`/`claimed` 且 live agent 仍存在的任务，重新注册审批监听器和超时定时器；`agent.status === 'idle'` 时立即收尾。
+- 取消：`cancelTask` 调用 `sessionController.cancel`、写失败结果、更新 state；`/handoff cancel` 和 `.dsh-sync/cancel/*.json` 控制文件都可触发。
 - 并发：默认 `handoffMaxConcurrent=2`；同一任务通过 state/lease 和 `activeTaskIds` 双重防重。
 
 ### 结果与产物
@@ -179,6 +182,7 @@ DSH base profile 启用 HMR 时：
 - 自动同步：默认关闭、idle 触发、running 跳过、session flush 防抖、定时兜底、skipped 结果、dispose 清理。
 - 会话保留：保护 live/pinned/archived/target/最近 N 个；仅删除超过窗口的会话；备份后删除；投影缓存清理。
 - 任务流转：默认自动执行、发送前审批、缺少审批 blocked、审批后不限制工具、任务会话创建与提示词、结果回退、产物缺失降级、超时取消、lease/重试/幂等、信号领取/ack/过期、handoff 保留清理。
+- 任务流转补充：global prepend 审批监听、agent 作用域监听、重载接管、`/handoff cancel`、取消控制文件。
 - 视频路由：MIME、Range 解析、200/206/416、HEAD、缺失/非视频/相对路径；
 - Client 渲染器注册：扩展名、renderer 模式、slot 组件；
 - 路径映射：本地/服务器双向、Markdown/工具/交付路径、空格与锚点、整份会话 frame 改写。

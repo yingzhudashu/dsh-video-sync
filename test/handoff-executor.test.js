@@ -86,6 +86,7 @@ function makeCtx() {
     cancel: [],
     setPreset: [],
     setPolicy: [],
+    approvalOptions: [],
     agents: new Map(),
     sessionEvents: new Map(),
   };
@@ -93,9 +94,18 @@ function makeCtx() {
     async create(request) {
       calls.create.push(request);
       const sessionId = `session-task-${calls.create.length}`;
+      const ctxHandlers = new Map();
       calls.agents.set(sessionId, {
         id: sessionId,
         async cancel(cause) { calls.cancel.push({ sessionId, cause }); },
+        ctxHandlers,
+        ctx: {
+          on(event, handler) {
+            if (!ctxHandlers.has(event)) ctxHandlers.set(event, new Set());
+            ctxHandlers.get(event).add(handler);
+            return () => ctxHandlers.get(event)?.delete(handler);
+          },
+        },
       });
       return { sessionId };
     },
@@ -137,9 +147,10 @@ function makeCtx() {
   };
   const ctx = {
     get(key) { return services[key]; },
-    on(event, handler) {
+    on(event, handler, options) {
       if (!handlers.has(event)) handlers.set(event, new Set());
       handlers.get(event).add(handler);
+      if (event === 'approval/request') calls.approvalOptions.push(options ?? null);
       return () => handlers.get(event)?.delete(handler);
     },
     effect(fn) {
@@ -240,6 +251,7 @@ test('auto-execute creates a dedicated session, applies full access, and records
     assert.match(prompt, /task-auto/);
 
     const approvalHandler = [...env.handlers.get('approval/request')][0];
+    assert.deepEqual(env.calls.approvalOptions[0], { global: true, prepend: true });
     let delegated = false;
     const allowed = await approvalHandler(
       { agent: { id: sessionId }, toolName: 'shell' },
@@ -247,6 +259,17 @@ test('auto-execute creates a dedicated session, applies full access, and records
     );
     assert.equal(allowed, 'allowed-once');
     assert.equal(delegated, false);
+
+    const agent = env.calls.agents.get(sessionId);
+    const agentApprovalHandler = [...agent.ctxHandlers.get('approval/request')][0];
+    assert.ok(agentApprovalHandler, 'agent-scoped approval listener');
+    let agentDelegated = false;
+    const agentAllowed = await agentApprovalHandler(
+      { agent: { id: sessionId }, toolName: 'bash' },
+      async () => { agentDelegated = true; return 'unavailable'; },
+    );
+    assert.equal(agentAllowed, 'allowed-once');
+    assert.equal(agentDelegated, false);
 
     emit(env.handlers, 'agent/status', { agent: { id: sessionId }, status: 'running' });
     writeAgentResult(env.root, task, {
@@ -269,6 +292,7 @@ test('auto-execute creates a dedicated session, applies full access, and records
     assert.equal(result.status, 'done');
     assert.equal(result.sessionId, sessionId);
     assert.equal(result.worker, 'server');
+    assert.equal(agent.ctxHandlers.get('approval/request').size, 0);
 
     let delegatedAfter = false;
     const after = await approvalHandler(
@@ -301,6 +325,10 @@ test('an approved task runs without a second approval and keeps full tool access
     assert.match(env.calls.prompt[0].content[0].text, /Do not ask the user for another approval/);
     const approvalHandler = [...env.handlers.get('approval/request')][0];
     assert.equal(await approvalHandler({ agent: { id: started.sessionId } }, async () => 'unavailable'), 'allowed-once');
+    const agent = env.calls.agents.get(started.sessionId);
+    const agentApprovalHandler = [...agent.ctxHandlers.get('approval/request')][0];
+    assert.ok(agentApprovalHandler);
+    assert.equal(await agentApprovalHandler({ agent: { id: started.sessionId }, toolName: 'bash' }, async () => 'unavailable'), 'allowed-once');
     assert.equal(readStateFile(env.spoolDir, 'task-approved').status, 'running');
   } finally {
     env.cleanup();
@@ -451,6 +479,122 @@ test('a timed-out task is cancelled and recorded as failed', async () => {
     assert.equal(env.finished[0].status, 'failed');
     assert.match(env.finished[0].result.error, /timed out/);
     assert.equal(readStateFile(env.spoolDir, 'task-timeout').status, 'failed');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('an active task is rehydrated after a plugin reload and registers its approval listener', async () => {
+  const env = setup();
+  try {
+    const task = prepareTask({
+      taskId: 'task-rehydrate',
+      title: 'Rehydrate task',
+      objective: 'Continue an in-flight task.',
+    }, { spool: 'local-to-server', now: NOW });
+    writeTaskFile(env.spoolDir, task);
+    const sessionId = 'session-rehydrate';
+    const ctxHandlers = new Map();
+    env.calls.agents.set(sessionId, {
+      id: sessionId,
+      status: 'running',
+      async cancel() {},
+      ctxHandlers,
+      ctx: {
+        on(event, handler) {
+          if (!ctxHandlers.has(event)) ctxHandlers.set(event, new Set());
+          ctxHandlers.get(event).add(handler);
+          return () => ctxHandlers.get(event)?.delete(handler);
+        },
+      },
+    });
+    writeJsonAtomic(path.join(env.spoolDir, 'state', 'task-rehydrate.json'), {
+      taskId: 'task-rehydrate',
+      status: 'running',
+      worker: 'server',
+      attempt: 1,
+      sessionId,
+      leaseExpiresAt: new Date(NOW + 60 * 60 * 1000).toISOString(),
+      updatedAt: new Date(NOW).toISOString(),
+    });
+
+    await env.executor.scan('test');
+    const approvalHandler = [...ctxHandlers.get('approval/request')][0];
+    assert.ok(approvalHandler, 'rehydrated approval listener');
+    assert.equal(
+      await approvalHandler({ agent: { id: sessionId }, toolName: 'bash' }, async () => 'unavailable'),
+      'allowed-once',
+    );
+
+    writeAgentResult(env.root, task, {
+      status: 'done',
+      summary: 'continued and finished',
+      artifacts: [],
+      verification: ['checked'],
+    });
+    emit(env.handlers, 'agent/status', { agent: { id: sessionId }, status: 'idle' });
+    env.clock.advance(100);
+    await flushAsync();
+    assert.equal(env.finished.length, 1);
+    assert.equal(env.finished[0].status, 'done');
+    assert.equal(env.finished[0].sessionId, sessionId);
+    assert.equal(readStateFile(env.spoolDir, 'task-rehydrate').status, 'done');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('a running task can be canceled directly', async () => {
+  const env = setup();
+  try {
+    const task = prepareTask({
+      taskId: 'task-cancel',
+      title: 'Cancel task',
+      objective: 'Should be canceled.',
+    }, { spool: 'local-to-server', now: NOW });
+    writeTaskFile(env.spoolDir, task);
+    const started = await env.executor.runTask('task-cancel');
+    const canceled = await env.executor.cancelTask('task-cancel', { reason: 'test cancel' });
+    assert.equal(canceled.sessionId, started.sessionId);
+    assert.equal(env.calls.cancel.length, 1);
+    assert.equal(env.finished.length, 1);
+    assert.equal(env.finished[0].status, 'failed');
+    assert.match(env.finished[0].result.summary, /test cancel/);
+    const state = readStateFile(env.spoolDir, 'task-cancel');
+    assert.equal(state.status, 'failed');
+    assert.equal(state.sessionId, started.sessionId);
+    assert.equal(env.executor.getState().active, 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('a cancel control file is processed by the next scan', async () => {
+  const env = setup();
+  try {
+    const task = prepareTask({
+      taskId: 'task-cancel-file',
+      title: 'Cancel via file',
+      objective: 'Should be canceled by control file.',
+    }, { spool: 'local-to-server', now: NOW });
+    writeTaskFile(env.spoolDir, task);
+    const started = await env.executor.runTask('task-cancel-file');
+    const cancelDir = path.join(env.root, '.dsh-sync', 'cancel');
+    fs.mkdirSync(cancelDir, { recursive: true });
+    writeJsonAtomic(path.join(cancelDir, 'request-1.json'), {
+      taskId: 'task-cancel-file',
+      reason: 'cancel from file',
+    });
+    await env.executor.scan('test');
+    await waitFor(() => env.finished.length === 1, 'cancel completion');
+    assert.equal(env.calls.cancel.length, 1);
+    assert.equal(env.calls.cancel[0].sessionId, started.sessionId);
+    assert.equal(env.finished[0].status, 'failed');
+    assert.match(env.finished[0].result.summary, /cancel from file/);
+    assert.equal(fs.existsSync(path.join(cancelDir, 'request-1.json')), false);
+    const ack = JSON.parse(fs.readFileSync(path.join(cancelDir, 'request-1.ack.json'), 'utf8'));
+    assert.equal(ack.ok, true);
+    assert.equal(ack.taskId, 'task-cancel-file');
   } finally {
     env.cleanup();
   }

@@ -153,6 +153,7 @@ C:\Users\<you>\Documents\dsh-video-sync
 /handoff result <taskId>
 /handoff run <taskId>
 /handoff retry <taskId>
+/handoff cancel <taskId>
 /handoff pull
 /handoff push
 ```
@@ -169,6 +170,7 @@ C:\Users\<you>\Documents\dsh-video-sync
 /handoff result <taskId>
 /handoff run <taskId>
 /handoff retry <taskId>
+/handoff cancel <taskId>
 /handoff resend <taskId>
 /handoff prune-signals
 ```
@@ -221,6 +223,7 @@ handoff/server-to-local/{tasks,state,results,attachments}
 - **审批通过后不限制工具**：任务会话默认使用 `danger-full-access`，插件自动放行执行期审批请求；不设工具白名单，`approval.note` 仅作审计。
 - **本地主动拉取**：服务器写 `.dsh-sync/pull/<signalId>.json`，本地每 30 秒轮询、领取、拉取并写 ack。服务器不会主动连接本地。
 - **任务专用会话**：不覆盖主同步会话；任务会话出现在对应工作区，受会话保留策略管理。
+- **可取消与重载恢复**：运行中的任务可用 `/handoff cancel <taskId>` 取消；插件重载后会接管 live 任务会话并重新注册审批监听器。
 - **结果可验证**：Agent 写 `result.json`，插件校验声明的产物；缺少 `result.json` 会从最后一条 assistant 消息生成 `needs_review` 结果；声明的产物缺失会把 `done` 降级为 `needs_review`。
 - **产物传输**：`result.json` 中声明的、未被排除规则排除的产物路径会加入拉取/回传路径。
 
@@ -358,10 +361,12 @@ GitHub Actions 会在 Node.js 24 上运行相同测试。
 - 排除的配音/模型/试听目录、`output/`、`tmp/archive/` 均未出现在服务器同步目录。
 - 自动同步单元测试覆盖：回合结束触发、running 时跳过、session flush 防抖、15 分钟定时兜底、并发/跳过结果、dispose 清理。
 - 任务流转单元测试覆盖：默认自动执行、发送前审批、缺少审批 blocked、审批后不限制工具、任务会话创建与提示词投递、结果回退、产物缺失降级、超时取消、lease/重试/幂等、拉取信号领取/ack/过期、handoff 保留清理。
+- 任务流转单元测试还覆盖：agent 作用域/global prepend 审批监听、插件重载后接管运行中任务、`/handoff cancel` 和取消控制文件。
 - 任务流转端到端实测（2027-01-01）：
   - 本地→服务器：服务器自动创建任务会话 `session-59330f81-9c91-4305-a631-5454421de4d8`，任务 `done`，本地拉取结果和产物；
   - 服务器→本地：本地自动创建任务会话 `session-3d9f199d-8fb5-4ed1-b75b-257bdfd4e702`，任务 `done`，本地把结果和产物推回服务器；
   - 本地 `/handoff send`：通过真实 SSH 推送任务 `task-send-smoke-001`，服务器自动创建任务会话 `session-26514fdc-ab93-41ed-ae51-2d7ffbdb59b4`，任务 `done`，本地拉取结果和产物；
+  - 审批路径：`task-approval-smoke-004` 使用 `workspace-write` 预设和发送方审批记录，执行期 4 次 `bash` 审批全部自动放行，任务 `done`；
   - 缺少审批的任务被标记 `blocked`，未创建会话、未调用模型；
   - 服务器插件 `1.5.0` 热加载，MainPID 不变、`NRestarts=0`。
 - 文件链接修复：服务器会话中旧的本机完整路径为 0；`present` 交付路径和 Markdown 链接已改写为服务器工作区路径。
@@ -413,6 +418,10 @@ systemctl show deepseekharness.service -p MainPID -p ActiveState -p NRestarts
 ### 任务 `awaiting_manual` 或 `failed`
 
 `awaiting_manual` 用 `/handoff run <taskId>`；`failed` 先看 state 的 `error`，再用 `/handoff retry <taskId>`。超时会取消任务会话并记录失败。
+
+### 需要立即停止任务
+
+用 `/handoff cancel <taskId>`。取消会终止任务会话、写失败结果并把 state 标为 `failed`；本地→服务器任务会向服务器写取消控制文件，由服务器执行器在下次扫描时处理。
 
 ### 本地一直不拉取结果
 

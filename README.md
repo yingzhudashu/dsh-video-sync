@@ -73,6 +73,7 @@ Task handoff:
 /handoff result <taskId>
 /handoff run <taskId>
 /handoff retry <taskId>
+/handoff cancel <taskId>
 /handoff pull
 /handoff push
 
@@ -83,6 +84,7 @@ Task handoff:
 /handoff result <taskId>
 /handoff run <taskId>
 /handoff retry <taskId>
+/handoff cancel <taskId>
 /handoff resend <taskId>
 /handoff prune-signals
 ```
@@ -134,6 +136,7 @@ handoff/server-to-local/{tasks,state,results,attachments}
 - **Full tool access after approval:** approved task sessions use the `danger-full-access` permission preset and the plugin auto-allows execution-time approval requests. There is no tool whitelist; `approval.note` is audit metadata only.
 - **Locally initiated transfer:** the server writes `.dsh-sync/pull/<signalId>.json`; the local plugin polls every 30 s, claims the signal, pulls the named task/result/artifact paths, and writes an ack. The server never pushes files to the local machine.
 - **Durable state and retries:** `state/<taskId>.json` carries status, worker, session id, attempt and lease. Tasks are claimed atomically; expired leases can be retried within `maxAttempts`; terminal tasks are not re-run.
+- **Cancel and reload recovery:** `/handoff cancel <taskId>` cancels a running task and records it as failed. After a plugin reload, the executor rehydrates live task sessions, re-registers their approval listener, and continues tracking them.
 - **Result and artifact transfer:** the agent writes `result.json` under the task result directory. Declared artifacts are verified and included in the pull/push paths. Missing `result.json` is synthesized from the final assistant message as `needs_review`; missing declared artifacts downgrade a done result to `needs_review`.
 - **Retention:** handoff records are pruned after 30 days when terminal; pull signals and acks after 7 days. Task sessions fall under the normal session retention policy.
 

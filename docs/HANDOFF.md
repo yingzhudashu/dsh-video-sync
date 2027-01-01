@@ -82,8 +82,10 @@ handoff/
 默认对任务专用会话启用：
 
 - 权限预设：`danger-full-access`；
-- 审批策略设为 `ask`，由插件监听 `approval/request` 并自动返回 `allowed-once`；
+- 审批策略设为 `ask`，由插件以 `{ global: true, prepend: true }` 监听 `approval/request` 并自动返回 `allowed-once`；`global` 绕过作用域过滤，`prepend` 确保排在客户端审批转发器之前；
 - 因此执行期即使某个工具通常会请求审批，也会直接放行，不会第二次打断用户。
+
+插件重载后会扫描 state 中仍为 `running`/`claimed` 且存在 live agent 的任务，重新接管并注册审批监听器，避免任务在重载后失去跟踪。仍无法恢复的卡住任务可用 `/handoff cancel <taskId>` 取消。
 
 相关配置：
 
@@ -321,6 +323,7 @@ Agent 应写：
 /handoff result <taskId>
 /handoff run <taskId>
 /handoff retry <taskId>
+/handoff cancel <taskId>
 /handoff pull
 /handoff push
 ```
@@ -329,6 +332,7 @@ Agent 应写：
 - `list` / `status` / `result`：查看本地副本。
 - `run`：手动执行 `awaiting_manual` 任务；也可在修正审批后重试 `blocked` 任务。
 - `retry`：重试失败任务。
+- `cancel`：取消运行中的任务；本地→服务器任务会向服务器写取消控制文件，服务器→本地任务直接取消。
 - `pull`：立即触发一次信号轮询。
 - `push`：把本地任务、服务器→本地任务的结果/产物推回服务器，并重试 outbox。
 
@@ -341,12 +345,14 @@ Agent 应写：
 /handoff result <taskId>
 /handoff run <taskId>
 /handoff retry <taskId>
+/handoff cancel <taskId>
 /handoff resend <taskId>
 /handoff prune-signals
 ```
 
 - `send`：校验并创建服务器→本地任务，写拉取信号。
 - `run` / `retry`：手动执行/重试本地→服务器任务。
+- `cancel`：取消运行中的本地→服务器任务，取消 Agent 并把任务标记为 `failed`。
 - `resend`：为已有任务重新写一个拉取信号（用于信号过期或丢失）。
 - `prune-signals`：按 `handoffSignalRetentionDays` 清理旧信号和 ack。
 
@@ -392,6 +398,7 @@ Agent 应写：
 | 产物没有传过来 | 检查产物路径是否被 `exclude` 排除；把需要交付的产物放在项目工作区或 `resultDir` 下 |
 | 任务会话没有出现 | 确认工作区 ID 配置正确；检查服务器/本地日志中的 `handoff task started` |
 | 任务卡住 | 默认 60 分钟超时会取消；可调小 `timeoutMinutes` 或 `handoffTaskTimeoutMinutes` |
+| 需要立即停止任务 | `/handoff cancel <taskId>`；取消会终止任务会话并把结果标记为 `failed` |
 
 ## 12. 本次验证记录（2027-01-01）
 
@@ -410,5 +417,10 @@ Agent 应写：
   - 服务器自动创建任务会话 `session-26514fdc-ab93-41ed-ae51-2d7ffbdb59b4`；
   - 任务状态 `done`，产物 `handoff-smoke-send/task-send-smoke-001.txt` 内容正确；
   - 本地拉取结果和产物，ack 为 `done`，且 ack 文件归属 `deepseekharness`。
+- 审批路径验证：
+  - `task-approval-smoke-001`、`002`、`003` 用于定位问题；发现审批事件是 agent 作用域的，且客户端审批转发器排在前面，仅注册在插件根上下文的监听器不会先执行，任务会卡在 `approval/asked`；
+  - 这三个测试任务已用 `/handoff cancel`（控制文件）取消并标记 `failed`；
+  - `task-approval-smoke-004` 使用 `workspace-write` 预设和发送方审批记录，执行期 4 次 `bash` 审批全部被插件自动放行（日志 `handoff auto-approved tool bash`），任务 `done`；
+  - 证明发送方审批通过后，接收方不会再二次打断用户。
 - 缺少审批的任务被正确标记 `blocked`，未创建会话、未调用模型。
-- 71 项单元测试通过；`npm run check` 通过。
+- 74 项单元测试通过；`npm run check` 通过。
