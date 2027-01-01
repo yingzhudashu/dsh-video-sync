@@ -92,7 +92,7 @@
 - **测试痕迹与清理**：验收产生了 8 个服务器任务会话、3 个本地任务会话以及 `handoff-smoke*` 小产物。v1.5.1 清理后，服务器 11 个测试会话已全部删除，仅保留主目标 `session-fcd0e2db-...`；服务器“测试”工作区为空，“视频制作”只保留主目标，DSH 状态约 10 MB。本地 3 个测试任务会话已归档并写入 `.dsh-sync/delete-session` 请求，将在下次本地 DSH 启动时自动删除；本地主目标和其他工作区会话不受影响。测试任务记录、信号/ack 和 `handoff-smoke*` 产物已清理。
 - **主目标会话**：本地主目标 `session-fcd0e2db-bb3e-4092-bc79-f0600ad5c3a3` 在验收期间处于 running（最后事件为 `step/start`），auto-sync 按设计跳过；任务流转没有写入该会话。服务器主目标会话保持独立。
 
-## v1.5.1 补充验收：测试会话清理与冷启动
+## v1.5.1/v1.5.2 补充验收：测试会话清理、冷启动与延迟去重
 
 - 服务器插件版本：`1.5.1`；冷启动后自动激活，日志不再出现 `workspaceRegistry service is unavailable`。
 - 服务器冷启动后 MainPID `3468564`，`NRestarts=0`，`ActiveState=active`。
@@ -106,6 +106,7 @@
   - 本地主目标 `session-fcd0e2db-...` 和其他工作区会话均保留。
 - 新增受保护的清理控制：拒绝主目标/pinned，live 会话归档并延迟，冷会话通过 `workspaceRegistry.deleteSession` 删除并清理投影缓存。
 - 新增启动顺序修复：服务器端通过 `ctx.inject(['workspaceRegistry'], ...)` 等待注册表就绪，避免冷启动后插件 inactive。
+- v1.5.2 增加同进程延迟去重：已归档的 live 会话请求不会被每 3 秒重复归档/写 ack，避免日志和磁盘无谓写入。
 - 新增 6 项会话清理单元测试，总计 81 项。
 
 ## 最终判定

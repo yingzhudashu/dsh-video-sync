@@ -141,7 +141,7 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 - 服务器启动后补写缺失信号，之后每 `handoffSignalRecoveryMinutes` 分钟恢复一次；`/handoff resend <taskId>` 可手动重发。
 - 信号/ack 默认保留 7 天；终态任务记录默认保留 30 天，由 `pruneHandoffSpools` 清理。
 
-### 手动测试会话清理（v1.5.1）
+### 手动测试会话清理（v1.5.1+）
 
 - 控制目录：`<workspace>/.dsh-sync/delete-session/<requestId>.json`；
 - 插件每 3 秒扫描一次；本地和服务器都安装；
@@ -149,6 +149,7 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 - live 会话不删除：可选 `archiveLive: true` 先调用 `workspaceRegistry.archiveSession(sessionId, { stopActivity: true })`，请求保留；下次 DSH 启动、Agent 释放写句柄后再调用 `workspaceRegistry.deleteSession(sessionId)`；
 - 冷会话直接删除，清理 `storages/session_projcache/sessions/<sessionId>.json`，写 `ok: true` ack；
 - 处理完删除请求文件，ack 留在目录中；
+- v1.5.2 起在进程内记录已延迟的请求，避免每 3 秒重复归档/写 ack；
 - 服务器冷启动修复：服务器端 `apply` 通过 `ctx.inject(['workspaceRegistry'], ...)` 等待注册表就绪后再激活，避免重启后插件因服务未就绪而处于 inactive。
 
 ## 视频预览

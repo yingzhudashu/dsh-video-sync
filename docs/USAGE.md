@@ -274,7 +274,7 @@ handoff/server-to-local/{tasks,state,results,attachments}
 
 默认保留最近 30 天和最近 20 个会话；live、pinned、archived、同步目标会话永不自动删除；删除前会备份到 `/srv/deepseekharness-state/backups/session-retention`。当前审计中 DSH 会话数据约 3 MB（4 个会话，均不到 1 天），没有符合条件的旧会话，因此未删除任何会话。
 
-### 手动删除测试会话（v1.5.1）
+### 手动删除测试会话（v1.5.1+）
 
 自动保留只处理超过 30 天的冷会话。测试会话通常很新，而且可能仍被 live Agent 持有写句柄，自动策略不会删除。v1.5.1 增加了显式、受保护的清理控制：
 
@@ -293,6 +293,7 @@ handoff/server-to-local/{tasks,state,results,attachments}
 - live 会话不会直接删除：若 `archiveLive: true`，先归档隐藏，请求保留；下次 DSH 启动、会话变冷后再自动删除；
 - 冷会话直接通过 `workspaceRegistry.deleteSession` 删除并清理投影缓存；
 - 处理结果写在同目录的 `<requestId>.ack.json`。
+- v1.5.2 起，同一进程内已延迟的请求不会每 3 秒重复处理；重启或会话变冷后才会再次处理。
 
 live 会话不能在不释放 Agent 的情况下安全删除，因此服务器/本地 DSH 需要一次正常重启才能完成 live 测试会话的最终删除。重启后无需人工操作。
 

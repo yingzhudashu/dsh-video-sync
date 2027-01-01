@@ -119,6 +119,11 @@ test('live sessions are deferred and optionally archived, then deleted after the
     assert.equal(deferred.archived, true);
     assert.equal(fs.existsSync(path.join(env.requests, 'live.json')), true);
 
+    // The same process does not archive or rewrite the deferred request again.
+    await env.cleanup.runOnce();
+    assert.equal(env.archived.length, 1);
+    assert.equal(fs.existsSync(path.join(env.requests, 'live.json')), true);
+
     env.liveSet.delete('session-live');
     await env.cleanup.runOnce();
     assert.deepEqual(env.deleted, ['session-live']);

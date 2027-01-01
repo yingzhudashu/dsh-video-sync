@@ -115,7 +115,7 @@ test('server mode registers the command and attaches a delivered session in-proc
     assert.deepEqual(workspace.sessionIds, [sessionId]);
     const status = await command.handler({ rawInput: 'status', agent: {}, attachments: [] });
     assert.match(status.text, /attached: yes/);
-    assert.match(status.text, /plugin: @local\/video-generator-sync 1\.5\.1/);
+    assert.match(status.text, /plugin: @local\/video-generator-sync 1\.5\.2/);
   } finally {
     for (const dispose of disposers.reverse()) dispose();
     fs.rmSync(root, { recursive: true, force: true });
