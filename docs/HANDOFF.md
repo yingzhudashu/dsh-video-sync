@@ -423,4 +423,4 @@ Agent 应写：
   - `task-approval-smoke-004` 使用 `workspace-write` 预设和发送方审批记录，执行期 4 次 `bash` 审批全部被插件自动放行（日志 `handoff auto-approved tool bash`），任务 `done`；
   - 证明发送方审批通过后，接收方不会再二次打断用户。
 - 缺少审批的任务被正确标记 `blocked`，未创建会话、未调用模型。
-- 74 项单元测试通过；`npm run check` 通过。
+- 75 项单元测试通过；`npm run check` 通过。完整验收矩阵见 [ACCEPTANCE.md](ACCEPTANCE.md)。

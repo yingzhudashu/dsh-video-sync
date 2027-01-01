@@ -1,0 +1,97 @@
+# 验收报告（2027-01-01）
+
+## 结论
+
+本轮对 `@local/video-generator-sync` v1.5.0 做了单元测试、静态检查、服务器/本地真实运行环境检查和双向任务流转端到端验收。**所有验收项通过，未发现阻塞性缺陷。**
+
+- 单元测试：**75 项通过**（`npm test`）。
+- 语法检查：`npm run check` 通过。
+- 服务器插件：`1.5.0`，`deepseekharness.service` active，MainPID `3364686`，`NRestarts=0`。
+- 本地插件：`include:video-generator-sync` enabled / active。
+- 任务流转：本地→服务器、服务器→本地、附件、产物、审批自动放行、重载接管、取消、重发信号均已实测。
+- 主同步会话与任务会话保持独立；任务会话不覆盖主会话。
+
+## 验收环境
+
+- 本地：Windows，DSH 桌面端，工作区 `D:\AIhub\VideoGenerator`。
+- 服务器：`robotclaw-server`，DSH `web` profile，工作区 `/var/lib/deepseekharness/视频制作`。
+- 服务器插件目录：`/opt/dsh-video-sync`。
+- 本地插件目录：`C:\Users\16785\Documents\deepseek-harness\default-workspace\dsh-video-sync`。
+- 任务流转配置：`handoffEnabled: true`、`handoffAutoExecute: true`、`handoffTaskPermissionPreset: danger-full-access`、`handoffAutoApproveTools: true`。
+
+## 测试矩阵
+
+| 编号 | 验收项 | 用例 / 证据 | 结果 |
+|---|---|---|---|
+| A1 | 单元测试 | 75 项 `node --test` 全部通过 | 通过 |
+| A2 | 静态检查 | `npm run check` 通过 | 通过 |
+| B1 | 本地→服务器自动执行 | `task-smoke-20270101-001`，服务器会话 `session-59330f81-9c91-4305-a631-5454421de4d8`，状态 `done`，产物 `handoff-smoke/task-smoke-20270101-001.txt` | 通过 |
+| B2 | 本地 `/handoff send` | `task-send-smoke-001`，真实 SSH 推送，服务器会话 `session-26514fdc-ab93-41ed-ae51-2d7ffbdb59b4`，状态 `done` | 通过 |
+| B3 | 服务器→本地自动执行 | `task-smoke-local-001`，本地会话 `session-3d9f199d-8fb5-4ed1-b75b-257bdfd4e702`，状态 `done`，结果和产物推回服务器 | 通过 |
+| B4 | 服务器 `/handoff send` + 附件 | `task-approval-local-001`，服务器发送任务，本地拉取 `attachments/task-approval-local-001/reference.txt`，本地会话 `session-706c1519-dcb4-4b9e-8770-603ad4efde01`，状态 `done` | 通过 |
+| B5 | 服务器审批自动放行 | `task-approval-smoke-004`，`workspace-write` 预设 + 发送方审批；4 次 `bash` 审批全部 `allowed-once`，状态 `done` | 通过 |
+| B6 | 本地审批自动放行 | `task-approval-local-001`；本地会话日志 5 次 `approval/asked` 全部 `approval/decided: allowed-once`（`pwsh`/`write`），状态 `done` | 通过 |
+| B7 | 缺少审批门禁 | `task-activation-check`，无审批记录，状态 `blocked`，未创建会话、未调用模型 | 通过 |
+| B8 | 插件重载接管 | `task-rehydrate-acceptance-002`，运行中触发服务器插件重载，日志 `handoff task rehydrated`，随后 `done`，本地拉取成功 | 通过 |
+| B9 | 服务器取消 | `task-approval-smoke-001/002/003`，`/handoff cancel`（控制文件）取消，状态 `failed`，结果标记 `failed` | 通过 |
+| B10 | 本地取消 | `task-cancel-local-001`，本地取消控制文件处理，ack `ok: true`，本地状态 `failed`，服务器收到失败 state/result | 通过 |
+| B11 | 重发信号与幂等 | 对已完成 `task-rehydrate-acceptance-002` 执行 `resend`；新 ack 为 `done`，任务仍为 `done`，未重复执行 | 通过 |
+| B12 | 主会话隔离 | 任务会话均为独立 `session-*`，与主目标 `session-fcd0e2db-bb3e-4092-bc79-f0600ad5c3a3` 不同；主会话文件仍存在 | 通过 |
+| B13 | 保留策略 | 单元测试覆盖会话/handoff 保留；当前任务均在 30 天窗口内，未误删；磁盘 27%，DSH 状态约 11 MB | 通过 |
+| B14 | 服务器/本地配置 | 两侧 profile 均启用 handoff；服务器插件热加载，`NRestarts=0` | 通过 |
+
+## 端到端证据
+
+### 本地→服务器
+
+- 任务：`task-smoke-20270101-001`、`task-send-smoke-001`。
+- 服务器任务会话：`session-59330f81-9c91-4305-a631-5454421de4d8`、`session-26514fdc-ab93-41ed-ae51-2d7ffbdb59b4`。
+- 服务器结果信号写出后，本地拉取 state、`result.json` 和产物，ack 为 `done`。
+- 本地 `/handoff send` 真实调用本地命令处理器并通过 SSH 推送任务。
+
+### 服务器→本地
+
+- 任务：`task-smoke-local-001`、`task-approval-local-001`。
+- 本地任务会话：`session-3d9f199d-8fb5-4ed1-b75b-257bdfd4e702`、`session-706c1519-dcb4-4b9e-8770-603ad4efde01`。
+- 本地执行完成后把 state、`result.json` 和产物推回服务器；服务器侧 state/result 可读。
+- `task-approval-local-001` 验证了服务器 `/handoff send`、附件拉取和本地审批自动放行。
+
+### 审批自动放行
+
+- 服务器：`task-approval-smoke-004`，日志 4 次 `handoff auto-approved tool bash`。
+- 本地：`task-approval-local-001`，本地会话日志 5 次 `approval/decided` 均为 `allowed-once`。
+- 修复要点：审批事件是 agent 作用域的，客户端审批转发器会先于普通监听器等待；插件以 `{ global: true, prepend: true }` 注册 `approval/request` 监听器，确保任务会话的审批直接放行。重载后接管任务时也会重新注册。
+
+### 重载接管
+
+- `task-rehydrate-acceptance-002` 运行期间通过修改服务器配置触发插件重新组合。
+- 日志：`handoff task started` → `handoff task rehydrated` → `handoff task finished ... done`。
+- 本地随后拉取结果和产物，任务没有重复执行。
+
+### 取消与重发
+
+- 服务器取消：`task-approval-smoke-001/002/003` 通过 `.dsh-sync/cancel/*.json` 控制文件取消，状态 `failed`。
+- 本地取消：`task-cancel-local-001` 通过本地 `.dsh-sync/cancel/*.json` 控制文件取消，ack `ok: true`，结果 `failed`。
+- 重发：对已完成任务 `resend` 后，本地只重新拉取并 ack，任务状态仍为 `done`，未重复执行。
+
+## 验收中发现并修复的问题
+
+1. **审批监听作用域/顺序**：普通 `approval/request` 监听器未能先于客户端审批转发器执行，任务卡在 `approval/asked`。修复为 `{ global: true, prepend: true }`，并保留 `agent.ctx` 监听作为补充。
+2. **插件重载后任务丢失跟踪**：新增启动时接管 live 任务会话、重新注册审批监听器和超时定时器。
+3. **卡住任务无法清理**：新增 `/handoff cancel` 和 `.dsh-sync/cancel/*.json` 控制文件。
+4. **租约过期且达到自动重试上限时手动重试被拒**：修复为手动 `force` 重试可重新领取。
+5. **ack 文件 root 归属**：本地信号辅助脚本改为以 `deepseekharness` 用户运行，避免服务器清理无权限。
+6. **附件校验失败残留**：发送失败时清理已复制的草稿附件。
+
+## 已知边界与说明
+
+- **插件重载时已有在途审批**：如果重载发生时某个审批请求已经发出，该请求是在旧监听器链上等待的，新进程无法回溯接管；此时用 `/handoff cancel <taskId>` 取消并重试。正常任务（重载后新发起的审批）不受影响。
+- **强权限模式**：任务会话默认 `danger-full-access` 并自动放行审批，这是为了最大化任务成功率。只应接受来自可信本地/服务器的任务书；不要将未经验证的外部内容直接放入 `handoff/`。
+- **systemd PrivateTmp**：服务器 DSH 使用私有 `/tmp`，写入 `/tmp` 的产物在宿主机 `/tmp` 不可见；跨端交付的产物应放在项目工作区或 `resultDir` 下。
+- **模型行为**：验收使用确定性小任务；真实生产任务仍受模型、外部 API 和素材状态影响，结果会以 `done` / `needs_review` / `failed` 如实记录。
+- **测试痕迹**：验收产生了 8 个服务器任务会话和 3 个本地任务会话，以及 `handoff-smoke*` 小产物；它们属于测试记录，可在工作区归档/删除，也会按 30 天保留策略清理。当前服务器 DSH 共 12 个会话（4 个原有 + 8 个任务会话），DSH 状态约 11 MB。
+- **主目标会话**：本地主目标 `session-fcd0e2db-bb3e-4092-bc79-f0600ad5c3a3` 在验收期间处于 running（最后事件为 `step/start`），auto-sync 按设计跳过；任务流转没有写入该会话。服务器主目标会话保持独立。
+
+## 最终判定
+
+**通过。** v1.5.0 的任务流转、审批自动放行、附件/产物回传、重载接管、取消、重发幂等和保留策略均通过验收；75 项单元测试与真实端到端测试通过。已记录的边界条件均有明确处理和操作方式，不构成阻塞问题。

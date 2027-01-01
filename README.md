@@ -247,6 +247,7 @@ Manual integration tests against a real server are described in [docs/USAGE.md](
 
 - [中文使用说明](docs/USAGE.md)
 - [任务流转（Handoff）](docs/HANDOFF.md)
+- [验收报告](docs/ACCEPTANCE.md)
 - [实现细节](docs/DETAIL.md)
 - [服务器会话清理策略](docs/RETENTION.md)
 

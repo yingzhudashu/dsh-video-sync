@@ -346,6 +346,8 @@ npm run check
 
 GitHub Actions 会在 Node.js 24 上运行相同测试。
 
+完整的验收矩阵、真实端到端证据和已知边界见 [ACCEPTANCE.md](ACCEPTANCE.md)。
+
 本次发布前的实际验证包括：
 
 - 本地插件通过 Plugin Manager 安装，`application: applied`，插件行 enabled/active；

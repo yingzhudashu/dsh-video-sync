@@ -221,6 +221,29 @@ test('claimTask can manually retry a blocked task after its approval is fixed', 
   }
 });
 
+test('manual force retry can reclaim an expired running task at the attempt limit', () => {
+  const root = tempRoot('dsh-handoff-expired-force-');
+  const spoolDir = path.join(root, 'handoff', 'local-to-server');
+  try {
+    const task = prepareTask(taskInput({ taskId: 'task-expired-force', maxAttempts: 1 }), { spool: 'local-to-server', now: NOW });
+    writeTask(spoolDir, task);
+    writeState(spoolDir, 'task-expired-force', {
+      status: 'running',
+      attempt: 1,
+      sessionId: 'session-dead',
+      leaseExpiresAt: new Date(NOW - 1000).toISOString(),
+    });
+    const automatic = claimTask(spoolDir, task, { worker: 'server', now: NOW, leaseMs: 60000 });
+    assert.equal(automatic.claimed, false);
+    assert.equal(automatic.reason, 'max attempts reached');
+    const manual = claimTask(spoolDir, task, { worker: 'server', now: NOW, leaseMs: 60000, force: true });
+    assert.equal(manual.claimed, true);
+    assert.equal(manual.state.attempt, 2);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('pull signals carry scoped paths and are idempotent with leases', () => {
   const signal = buildPullSignal({
     kind: 'result-available',

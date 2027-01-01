@@ -187,4 +187,4 @@ DSH base profile 启用 HMR 时：
 - Client 渲染器注册：扩展名、renderer 模式、slot 组件；
 - 路径映射：本地/服务器双向、Markdown/工具/交付路径、空格与锚点、整份会话 frame 改写。
 
-真实 SSH/DSH 集成验证记录见仓库根目录的发布记录和 `docs/USAGE.md`。
+真实 SSH/DSH 集成验证记录见 `docs/ACCEPTANCE.md`、仓库根目录的发布记录和 `docs/USAGE.md`。
