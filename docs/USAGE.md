@@ -1,0 +1,222 @@
+# 使用说明
+
+本文说明如何在本地 DSH 与服务器 DSH 之间同步 VideoGenerator 工作区和指定会话，并回答“是否必须重启”。
+
+## 先回答：需要重启吗？
+
+| 操作 | 本地电脑 | 本地 DSH 进程 | 服务器 DSH 进程 | 页面 |
+|---|---|---|---|---|
+| 安装或更新同步插件 | 不需要 | 不需要（启用 HMR 时） | 不需要（`web` profile 重新组合） | 刷新已打开的页面 |
+| `/video-sync to-server` | 不需要 | 不需要 | **不需要**，插件在进程内挂载会话 | 刷新服务器页面查看新会话 |
+| `/video-sync from-server` | 不需要 | 目标会话不能处于 live 状态；通常不需要重启 DSH，必要时可重启本地 DSH 且不要打开目标会话 | 不需要 | 刷新或重新打开本地会话 |
+| 首次手动导入（插件出现之前） | 不需要 | 不需要 | 曾为首次手动导入重启过一次 | — |
+
+结论：
+
+- **本地电脑不需要重启。**
+- **本地 DSH 正常不需要重启。** 插件安装/更新走 profile 重新组合和 HMR；`to-server` 只读取本地工作区与会话文件。
+- **服务器 DSH 不需要重启。** 服务器插件通过 `workspaceRegistry.get(workspaceId).attachSession(sessionId)` 在现有进程中挂载会话。
+- 需要的是**刷新页面**：已打开的 DSH 页面刷新后，才会显示新注册的命令或新导入的会话。
+- `from-server` 是 handoff 操作。如果目标会话在本地 DSH 中已经是 live agent，插件会拒绝覆盖。此时需要让目标会话变冷：关闭目标会话；若关闭后 agent 仍然 live，则重启本地 DSH 后**不要打开目标会话**，再从另一个本地会话执行 `from-server`。这是本地写入安全要求，不是服务器重启，也不是电脑重启。
+
+## 工作方式
+
+本地插件：
+
+1. 计算本地工作区 manifest（路径、类型、大小、SHA-256）。
+2. 通过 SSH 在服务器上生成同一筛选范围的 manifest。
+3. 只上传缺失或变化的文件/目录；空目录也会同步。
+4. 只重写会话 zstd 日志的第一个 header frame，把 `cwd` 映射到服务器工作区；后续 frames 原样保留。
+5. 写入服务器会话目录和 `.dsh-sync/attach.json` 触发器。
+
+服务器插件：
+
+1. 轮询 `.dsh-sync/attach.json`。
+2. 在 DSH 进程内调用 `workspaceRegistry.get(workspaceId).attachSession(sessionId)`。
+3. 写回 `.dsh-sync/attach-result.json`，本地端看到 `ok: true` 后结束。
+
+## 安装
+
+### 本地 DSH
+
+将本仓库目录放到本地任意位置，例如：
+
+```text
+C:\Users\<you>\Documents\dsh-video-sync
+```
+
+在 DSH 的 **Plugins → Add plugin** 中选择该目录，或使用 Plugin Manager 的 `install_bundle`，目标是该包的绝对目录。
+
+安装成功后：
+
+- 插件行是 `include:video-generator-sync`；
+- 包名是 `@local/video-generator-sync`；
+- 插件管理器的 `application` 应为 `applied`；
+- 刷新一次 DSH 页面，在会话输入 `/video-sync status`。
+
+如果命令没有出现，先刷新页面；仍没有时检查 Plugins 页面中该插件是否 enabled。当前 base profile 已启用 HMR，通常不需要重启 DSH 进程。
+
+### 服务器 DSH（`web` profile）
+
+把同一个包复制到服务器，例如 `/opt/dsh-video-sync`，然后：
+
+1. 在服务器 profile 的 `node_modules/@local/` 下建立指向该目录的符号链接：
+   `video-generator-sync -> /opt/dsh-video-sync`。
+2. 在 profile 的 `package.json` 中：
+   - `dependencies` 增加 `"@local/video-generator-sync": "link:/opt/dsh-video-sync"`；
+   - `dsh.profile.bundles` 增加 `"@local/video-generator-sync"`。
+3. 保存 `package.json`。DSH 的 profile 监听会触发重新组合；插件在 Linux 上自动进入 server 模式。
+4. 检查：
+   - `systemctl show deepseekharness.service -p MainPID -p ActiveState -p NRestarts`；
+   - 正常情况下 MainPID 不变、`NRestarts=0`、状态 active；
+   - 工作区下出现 `.dsh-sync/` 目录，说明服务器插件已激活。
+
+如果服务器没有 pnpm，手工链接即可；不要为此安装一整套包管理器。若 profile 未启用 HMR，则首次加载或更新需要下一次正常重启，但日常 `to-server` 仍然不需要重启。
+
+## 配置
+
+默认值在 `lib/config.js`。可以通过 DSH 插件配置覆盖（row id 为 `video-generator-sync`）：
+
+```yaml
+- id: video-generator-sync
+  config:
+    server: robotclaw-server
+    localRoot: D:\AIhub\VideoGenerator
+    localCwd: D:\AIhub\VideoGenerator
+    serverRoot: /var/lib/deepseekharness/视频制作
+    serverCwd: /var/lib/deepseekharness/视频制作
+    sessionId: session-...
+    localWorkspaceId: ...
+    serverWorkspaceId: ...
+    incremental: true
+```
+
+常用配置：
+
+| 字段 | 说明 |
+|---|---|
+| `server` | 本地 SSH 别名，默认 `robotclaw-server` |
+| `localRoot` / `localCwd` | 本地工作区路径和会话 header 的 `cwd` |
+| `serverRoot` / `serverCwd` | 服务器工作区路径和会话 header 的 `cwd` |
+| `sessionId` | 要同步的 DSH 会话 ID |
+| `localWorkspaceId` / `serverWorkspaceId` | 本地/服务器工作区 ID |
+| `serverSessionRoot` | 服务器 DSH 会话根目录 |
+| `serverSessionProjectDir` | 服务器 DSH 为工作区路径编码出的 session 子目录 |
+| `syncDirs` | 需要同步的相对目录 |
+| `exclude` | 排除模式（按路径段匹配，支持 `*`） |
+| `incremental` | `false` 时强制全量 tar 传输，用于排查问题 |
+
+## 命令
+
+本地：
+
+```text
+/video-sync status
+/video-sync to-server
+/video-sync from-server
+```
+
+服务器：
+
+```text
+/video-sync status
+/video-sync refresh
+```
+
+`status` 会输出插件版本、本地/远端大小、会话文件和触发器状态。`refresh` 重新把配置的会话挂到配置的工作区。
+
+## 推荐流程（交替式单写者）
+
+同一会话同一时间只在一端继续运行。
+
+### 本地 → 服务器
+
+1. 本地工作完成，停止对工作区的写入。
+2. 在本地执行 `/video-sync to-server`。
+3. 等待返回 `Files: ...` 和 `Session: ... attached ...`。
+4. 刷新服务器 DSH 页面，打开对应会话继续。
+5. 本地不要再继续写同一会话，直到下一次明确 handoff。
+
+### 服务器 → 本地
+
+1. 确保本地目标会话是冷的（没有 live agent）。
+2. 在本地另一个会话执行 `/video-sync from-server`；不要在当前正在使用的目标会话里直接执行。
+3. 插件拉取变化的文件、空目录和会话文件，写回本地会话目录，并保留 `.bak` 备份。
+4. 刷新本地 DSH 页面或重新打开目标会话。
+
+如果提示 `target session is currently live in local DSH`，说明本地仍持有目标会话。关闭目标会话；若仍不行，重启本地 DSH 后不要打开目标会话，再从另一个会话拉取。电脑本身不需要重启，服务器也不需要重启。
+
+## 增量同步与首次传输
+
+- 首次同步当前约 384 MB 的工作区需要完整传输；在这条连接上实测约 11 分钟。
+- 之后的 `to-server` 只传变化文件和会话日志；实测无文件变化时约 8 秒。
+- `from-server` 同样只拉取与服务器不同的文件；目标目录中本地独有的文件不会被删除。
+- 空目录会作为 manifest 条目同步。
+- 传输完成后会重新读取目标 manifest 并比对；不一致会报错，不会假装成功。
+- 不删除目标端独有的文件，不跟随符号链接。需要精确镜像时，请另行清理目标端独有文件。
+
+## 测试
+
+仓库自带单元测试：
+
+```text
+npm test
+npm run check
+```
+
+GitHub Actions 会在 Node.js 24 上运行相同测试。
+
+本次发布前的实际验证包括：
+
+- 本地插件通过 Plugin Manager 安装，`application: applied`，插件行 enabled/active；
+- 服务器插件安装/更新后 `deepseekharness.service` MainPID 不变、`NRestarts=0`；
+- `/video-sync to-server` 首次全量同步后，增量同步实测 8–9 秒；服务器 ack 为 `ok: true`；
+- 服务器 `workspace.json` 的“视频制作”工作区包含目标会话；
+- `from-server` 在隔离的本地 DSH home/root 上验证：
+  - 全量拉取 1107 个文件 / 398,915,878 字节；
+  - 增量拉取只更新变化文件，并能创建服务器上的空目录；
+  - 无变化时返回 `already up to date`；
+  - 会话 header 的 `cwd` 正确映射回本地；
+  - live 目标会话会被拒绝覆盖；
+- 排除的配音/模型/试听目录、`output/`、`tmp/archive/` 均未出现在服务器同步目录。
+
+## 故障排查
+
+### 看不到 `/video-sync`
+
+刷新页面；确认插件行 `include:video-generator-sync` 为 enabled。必要时查看插件管理器日志。不要先重启整个 DSH。
+
+### `to-server` 报服务器没有 ack
+
+确认服务器 `web` profile 已安装插件并激活，服务器工作区下存在 `.dsh-sync/`。服务器插件更新后，需要触发一次 profile 重新组合（修改 profile patch/manifest，或通过 Plugin Manager）；不需要重启服务。检查：
+
+```text
+systemctl show deepseekharness.service -p MainPID -p ActiveState -p NRestarts
+```
+
+### `from-server` 报 target session is currently live
+
+这是保护机制。目标会话在本地 DSH 中仍被加载。关闭目标会话，或重启本地 DSH 后不要打开它，再从另一个会话执行。不要强行覆盖 live 会话文件。
+
+### 首次同步很慢
+
+首次需要传输约 384 MB；服务器出站约 0.6 MB/s 时，全量拉取约 11 分钟。后续增量会快很多。
+
+### 增量 manifest 失败并回退到全量
+
+检查服务器 `python3`、`sudo -n`、SSH 连通性。回退到全量是安全行为，但会慢。插件日志会打印 `incremental manifest unavailable` 或 `falling back`。
+
+### `server verification failed` / `local verification failed`
+
+同步期间源文件发生变化，或目标端权限/磁盘有问题。停止写入后重试；检查服务器磁盘空间。
+
+### 会话 ID 不匹配
+
+`remapSession` 会校验 header 的 `id` 与配置的 `sessionId`。确认 `sessionId` 和服务器 session 目录没有配错。
+
+## 安全与范围
+
+- 不传输本地配音模型、TTS 输出、试听工程。
+- 默认排除 `.env`、`.env.*`、`.git/`、缓存和锁文件。
+- 服务器写入使用受限的 `sudo -n` 命令；触发器文件只接受配置的会话/工作区 ID。
+- 不要把 GitHub token 或 SSH 私钥写进本仓库。发布仓库只包含插件源码、文档和测试。

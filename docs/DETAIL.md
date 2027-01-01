@@ -1,0 +1,91 @@
+# VideoGenerator 同步插件：实现细节
+
+本插件在本地 DSH 与服务器 DSH 之间同步 VideoGenerator 工作区和指定会话，支持交替式单写者 handoff。包名为 `@local/video-generator-sync`，版本见 `package.json`。
+
+## 模块
+
+| 文件 | 职责 |
+|---|---|
+| `index.js` | 注册 `/video-sync`，执行本地/服务器同步，调用 SSH/SCP/tar |
+| `lib/config.js` | 默认配置、配置合并、版本号、平台相关 `tar` 命令 |
+| `lib/session.js` | 查找本地/服务器会话文件；扫描 zstd frames；只重写 header frame |
+| `lib/manifest.js` | 排除规则、本地/远端 manifest、SHA-256、差异比较、服务器 Python 脚本生成 |
+| `test/*.test.js` | Node 内置测试运行器的单元测试 |
+
+## 会话文件重映射
+
+DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
+
+1. 用 `scanZstdFrames` 按 zstd 帧格式遍历所有 frame；
+2. 解压第一个 frame，确认它是仅含一行 header 的 frame；
+3. 校验 header `type === 'session'` 和可选的 `expectedId`；
+4. 修改 header 的 `cwd`（以及可选的 `id`）；
+5. 重新压缩第一个 frame，后续 frame 原样拼接。
+
+因此不会重写会话事件，也不会丢失历史。`from-server` 会校验 header id 与配置一致；测试覆盖 header 重写、id 不匹配拒绝、后续 frame 字节不变和复制时改 id。
+
+## 增量文件同步
+
+### 本地 manifest
+
+- 只遍历 `syncDirs` 中存在的目录和根目录下的顶层文件。
+- 排除模式按路径段匹配，支持 `*`；默认排除 `.env`、`.env.*`、`.git`、`.dsh-sync`、`__pycache__`、`*.pyc`、`.pytest_cache`、`.runlive-supervisor.lock`。
+- 非空目录由其中的文件隐含表示；**空目录**会显式记录为 `{"type":"dir","size":0,"sha256":""}`。
+- 文件用流式 SHA-256 计算，最多 4 个并发。
+- 符号链接被跳过，避免同步越出工作区。
+
+### 服务器 manifest
+
+通过 `ssh <server> 'sudo -n python3 -'` 运行 Python 脚本。脚本接收嵌入的 JSON 配置（根目录、路径、排除模式），遍历相同范围，输出同样结构的 JSON manifest。路径通过 `os.walk` 和 `os.path.relpath` 统一成 POSIX 相对路径。
+
+### 差异与传输
+
+- `to-server`：比较本地 manifest 与服务器 manifest；只把缺失/变化的文件打成 tar 上传；空目录用 `mkdir -p` 创建；随后重新读取服务器 manifest 验证。
+- `from-server`：先读取服务器全量 manifest；本地只为服务器列出的路径计算 manifest；只下载变化文件；空目录在本地创建；随后重新读取本地 manifest 验证。
+- `incremental: false` 时跳过 manifest，走原始全量 tar 路径。
+- 目标端独有的文件不会被删除；符号链接不同步。
+
+## 服务器热挂载
+
+服务器插件在 Linux 上自动进入 server 模式：
+
+- 启动时若配置的会话文件存在，尝试 `attachSession`；
+- 轮询 `<serverRoot>/.dsh-sync/attach.json`；
+- 解析 `{sessionId, workspaceId, nonce}`；
+- 调用 `workspaceRegistry.get(workspaceId).attachSession(sessionId)`；
+- 写回 `attach-result.json`，包含 `ok`、`nonce`、时间与错误信息；
+- 删除触发器。
+
+触发器使用 `.tmp` 文件加 `mv -f` 原子替换；`busy` 标志避免重入。该流程不重启 DSH 进程。
+
+## 安全与失败处理
+
+- SSH 命令中的路径使用 shell 单引号转义。
+- 上传 tar 先校验本地/远端 SHA-256，再解压。
+- 同步完成后重新比对 manifest；不一致则报错。
+- `from-server` 通过 `ctx.get('agents').get(sessionId)` 检查本地目标是否 live；live 时拒绝覆盖，避免本地运行中的写入方与导入竞争。
+- `from-server` 写回前保留 `.bak` 备份。
+- `.env` 和 `.env.*` 默认排除；GitHub token、SSH 密钥不进入仓库。
+
+## 重启与 HMR
+
+DSH base profile 启用 HMR 时：
+
+- 插件安装/更新通过 profile 重新组合替换 linked package 的模块，不需要重启 DSH 进程；
+- 服务器插件通过 profile manifest/patch 变化触发重新组合；
+- 页面已打开时仍需要刷新才能看到新命令/新会话。
+
+没有 HMR 的启动方式需要下一次正常重启；服务器日常同步仍不需要重启。
+
+## 测试
+
+`npm test` 覆盖：
+
+- 排除规则、顶层文件筛选、空目录、manifest 哈希与差异；
+- 远端 manifest 比较时忽略本地独有文件；
+- zstd frame 扫描、header 重映射、id 校验、后续 frame 不变；
+- 本地会话路径查找；
+- 插件版本一致、本地命令注册、服务器模式命令注册与进程内 attach；
+- live 会话拒绝覆盖（由手动集成测试覆盖）。
+
+真实 SSH/DSH 集成验证记录见仓库根目录的发布记录和 `docs/USAGE.md`。

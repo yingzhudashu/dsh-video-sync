@@ -1,0 +1,4 @@
+- insert:
+    - id: video-generator-sync
+      name: '@local/video-generator-sync'
+      config: {}

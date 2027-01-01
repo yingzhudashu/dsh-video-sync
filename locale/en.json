@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "VideoGenerator sync",
+    "description": "Sync the VideoGenerator workspace and its DSH session between the local desktop and the server without restarting the server DSH process.",
+    "detail": "docs/DETAIL.md"
+  }
+}
