@@ -6,7 +6,7 @@ import path from 'node:path';
 import { installSessionCleanup } from '../lib/session-cleanup.js';
 import { writeJsonAtomic } from '../lib/handoff.js';
 
-function makeEnv({ live = [], pinned = [] } = {}) {
+function makeEnv({ live = [], pinned = [], syncSessionIds = null } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-session-cleanup-'));
   const stateRoot = path.join(root, 'state');
   const requests = path.join(root, '.dsh-sync', 'delete-session');
@@ -33,7 +33,7 @@ function makeEnv({ live = [], pinned = [] } = {}) {
   };
   const cleanup = installSessionCleanup(
     ctx,
-    { sessionId: 'session-main' },
+    { sessionId: 'session-main', ...(syncSessionIds ? { syncSessionIds } : {}) },
     root,
     stateRoot,
     registry,
@@ -88,6 +88,18 @@ test('the configured main session is always refused', async () => {
     assert.equal(ack.ok, false);
     assert.match(ack.error, /configured main session/);
     assert.equal(fs.existsSync(path.join(env.requests, 'main.json')), false);
+  } finally {
+    env.cleanupAll();
+  }
+});
+
+test('additional configured sync sessions are refused', async () => {
+  const env = makeEnv({ syncSessionIds: ['session-main', 'session-second'] });
+  try {
+    addRequest(env, 'second', { sessionId: 'session-second' });
+    await env.cleanup.runOnce();
+    assert.deepEqual(env.deleted, []);
+    assert.match(readAck(env, 'second').error, /configured sync session/);
   } finally {
     env.cleanupAll();
   }

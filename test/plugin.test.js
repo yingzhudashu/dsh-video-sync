@@ -95,10 +95,14 @@ test('autoSync installs the session and persistence listeners', async () => {
 test('server mode registers the command and attaches a delivered session in-process', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-video-sync-server-'));
   const sessionId = 'session-test';
+  const secondId = 'session-second';
   const projectDir = '--project--';
   const sessionDir = path.join(root, 'sessions', projectDir, sessionId);
   fs.mkdirSync(sessionDir, { recursive: true });
   fs.writeFileSync(path.join(sessionDir, 'session.v4.jsonl.zstd'), 'x');
+  const secondDir = path.join(root, 'sessions', projectDir, secondId);
+  fs.mkdirSync(secondDir, { recursive: true });
+  fs.writeFileSync(path.join(secondDir, 'session.v4.jsonl.zstd'), 'y');
   const workspace = {
     title: 'demo',
     sessionIds: [],
@@ -114,6 +118,7 @@ test('server mode registers the command and attaches a delivered session in-proc
       serverSessionProjectDir: projectDir,
       serverWorkspaceId: 'workspace-test',
       sessionId,
+      additionalSessionIds: [secondId],
       pollMs: 100000,
     });
     assert.ok(injectCalls.some((deps) => deps.includes('workspaceRegistry')));
@@ -122,10 +127,11 @@ test('server mode registers the command and attaches a delivered session in-proc
     assert.ok(commands.get('handoff'));
     const refreshed = await command.handler({ rawInput: 'refresh', agent: {}, attachments: [] });
     assert.equal(refreshed.kind, 'success');
-    assert.deepEqual(workspace.sessionIds, [sessionId]);
+    assert.deepEqual([...workspace.sessionIds].sort(), [sessionId, secondId].sort());
     const status = await command.handler({ rawInput: 'status', agent: {}, attachments: [] });
     assert.match(status.text, /attached: yes/);
-    assert.match(status.text, /plugin: @local\/video-generator-sync 1\.6\.0/);
+    assert.match(status.text, /plugin: @local\/video-generator-sync 1\.7\.0/);
+    assert.match(status.text, new RegExp(secondId));
   } finally {
     for (const dispose of disposers.reverse()) dispose();
     fs.rmSync(root, { recursive: true, force: true });

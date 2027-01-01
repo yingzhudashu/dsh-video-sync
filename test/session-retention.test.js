@@ -67,10 +67,11 @@ test('scanSessionFiles and collectRetentionSessions read the server layout', () 
         getSessionHeaders: () => [{ id: 'session-old', origin: undefined }],
       }],
     };
-    const sessions = collectRetentionSessions({ registry, agents: { get: () => undefined }, cfg: { sessionId: 'target' }, files });
+    const sessions = collectRetentionSessions({ registry, agents: { get: () => undefined }, cfg: { sessionId: 'target', syncSessionIds: ['target', 'session-old'] }, files });
     assert.equal(sessions.length, 1);
     assert.equal(sessions[0].workspaceTitle, 'Workspace');
     assert.equal(sessions[0].live, false);
+    assert.equal(sessions[0].target, true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

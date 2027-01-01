@@ -118,6 +118,7 @@ test('session path helpers use the configured roots', () => {
     sessionId: 'session-test',
   };
   assert.equal(remoteSessionFile(cfg), '/srv/state/sessions/--project--/session-test/session.v4.jsonl.zstd');
+  assert.equal(remoteSessionFile(cfg, 'session-second'), '/srv/state/sessions/--project--/session-second/session.v4.jsonl.zstd');
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-video-sync-home-'));
   const previous = process.env.DSH_HOME;
   try {

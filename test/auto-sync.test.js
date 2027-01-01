@@ -84,6 +84,16 @@ test('autoSync is off by default and numeric fields are normalized', () => {
   assert.equal(cfg.autoSyncDebounceMs, 250);
 });
 
+test('additionalSessionIds are normalized into syncSessionIds', () => {
+  const cfg = configOf({
+    mode: 'local',
+    sessionId: 'session-primary',
+    additionalSessionIds: ['session-second', 'session-second', 'bad-id', 'session-primary'],
+  });
+  assert.deepEqual(cfg.additionalSessionIds, ['session-second']);
+  assert.deepEqual(cfg.syncSessionIds, ['session-primary', 'session-second']);
+});
+
 function config(overrides = {}) {
   return {
     sessionId: 'session-test',
@@ -160,6 +170,23 @@ test('autoSyncWhileRunning false restores pause-until-idle behavior', async () =
   clock.advance(10);
   await flush();
   assert.equal(calls, 1);
+});
+
+test('auto sync listens to every configured session', async () => {
+  const { ctx, handlers } = makeCtx();
+  const clock = makeTimers();
+  let calls = 0;
+  installAutoSync(ctx, config({ syncSessionIds: ['session-test', 'session-second'] }), async () => { calls++; return { kind: 'success' }; }, () => {}, { timers: clock.timers, now: clock.now });
+  const status = [...handlers.get('agent/status')][0];
+  const flushEvent = [...handlers.get('session-persistence/flush')][0];
+  status({ agent: { id: 'session-second' }, status: 'running' });
+  clock.advance(10);
+  await flush();
+  assert.equal(calls, 1);
+  flushEvent(['session-second']);
+  clock.advance(10);
+  await flush();
+  assert.equal(calls, 2);
 });
 
 test('session flush schedules a debounced sync when idle', async () => {

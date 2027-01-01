@@ -10,7 +10,7 @@
 | `lib/config.js` | 默认配置、配置合并、版本号、平台相关 `tar` 命令 |
 | `lib/session.js` | 查找本地/服务器会话文件；扫描 zstd frames；只重写 header frame；live 快照可丢弃尾部不完整 frame |
 | `lib/manifest.js` | 排除规则、本地/远端 manifest、SHA-256、差异比较、服务器 Python 脚本生成 |
-| `lib/auto-sync.js` | 可选自动同步：running/idle 触发、启动补同步、flush、定时兜底、follow-up 合并与并发保护 |
+| `lib/auto-sync.js` | 可选自动同步：所有配置会话的 running/idle、flush、启动补同步、定时兜底、follow-up 合并与并发保护 |
 | `lib/live-session.js` | 定位并释放空闲 live agent 的 Cordis lifecycle effect；运行中的 agent 不打断 |
 | `lib/video-route.js` | 鉴权 `/api/video` 路由：Range/HEAD/206/416、分块读取、视频 MIME |
 | `lib/session-retention.js` | 服务器会话保留：扫描、保护规则、备份、通过 workspaceRegistry 删除 |
@@ -62,7 +62,7 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 
 服务器插件在 Linux 上自动进入 server 模式：
 
-- 启动时若配置的会话文件存在，尝试 `attachSession`；
+- 启动时挂载 `syncSessionIds` 以及目标工作区现有成员中文件存在的会话；
 - 轮询 `<serverRoot>/.dsh-sync/attach.json`；
 - 解析 `{sessionId, workspaceId, nonce, replaceSession}`；
 - `replaceSession` 为 true 时，快照位于 `.dsh-sync/session-<nonce>.zstd`：
@@ -75,12 +75,22 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 
 触发器使用 `.tmp` 文件加 `mv -f` 原子替换；`busy` 标志避免重入。该流程不重启 DSH 进程。
 
+### 多会话队列（v1.7.0）
+
+- 配置：主 `sessionId` 加 `additionalSessionIds`；`configOf` 规范化为 `syncSessionIds`（去重、过滤非法 ID、主会话始终在队列中）。
+- 本地 `to-server`：共享文件只同步一次；然后按队列顺序逐个生成会话快照、上传到 `.dsh-sync/session-<nonce>.zstd`、写 trigger、等待 ack；每个 ack 后等待服务器清除 trigger，避免下一会话的 trigger 被误删。
+- 服务器 `processTrigger` 使用 payload 的 `sessionId` 计算 `remoteSessionFile(cfg, sessionId)`，逐个释放/替换/挂载；一个服务器会话 running 只延后该会话，其他会话继续。
+- `from-server`：文件拉取一次；逐个下载冷会话并写回本地；本地 live 的会话跳过；全部 live 时返回 skipped。
+- 自动同步：`auto-sync.js` 监听 `syncSessionIds` 中任意会话的 `agent/status`、`session-persistence/flush`。
+- 保留/清理：`session-retention.js` 与 `session-cleanup.js` 保护所有 `syncSessionIds`，不只主会话。
+- 服务器启动时：挂载 `syncSessionIds` 以及目标工作区现有成员中文件存在的会话。
+
 ## 自动同步（本地 → 服务器，默认关闭）
 
-`autoSync: true` 时，`applyLocal` 安装 `installAutoSync`：
+`autoSync: true` 时，`applyLocal` 安装 `installAutoSync`，监听 `syncSessionIds` 中所有会话：
 
-- 监听 `agent/status`：目标 `sessionId` 进入 `running` 或 `idle` 后，防抖 `autoSyncDebounceMs` 触发 `to-server`；
-- 监听 `session-persistence/flush`：`sessionIds` 包含目标会话时标记 dirty，running 或 idle 都可防抖触发；
+- 监听 `agent/status`：任意 `syncSessionIds` 会话进入 `running` 或 `idle` 后，防抖 `autoSyncDebounceMs` 触发 `to-server`；
+- 监听 `session-persistence/flush`：`sessionIds` 包含任意配置会话时标记 dirty，running 或 idle 都可防抖触发；
 - 监听 `agent/disposed`：目标离开 registry 时把 running 状态置为 false，若有待同步内容则调度；
 - 启动补同步：`autoSyncStartDelayMs` 后执行一次 `startup`，插件重载或 DSH 启动后立即追平；
 - `setInterval`：每 `autoSyncIntervalMinutes` 分钟触发一次兜底同步，running 时也生效；
@@ -156,7 +166,7 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 
 - 控制目录：`<workspace>/.dsh-sync/delete-session/<requestId>.json`；
 - 插件每 3 秒扫描一次；本地和服务器都安装；
-- 拒绝配置的主目标 `cfg.sessionId` 和 pinned 会话；
+- 拒绝所有配置的同步会话（`syncSessionIds`，含主目标和额外会话）和 pinned 会话；
 - live 会话不删除：可选 `archiveLive: true` 先调用 `workspaceRegistry.archiveSession(sessionId, { stopActivity: true })`，请求保留；下次 DSH 启动、Agent 释放写句柄后再调用 `workspaceRegistry.deleteSession(sessionId)`；
 - 冷会话直接删除，清理 `storages/session_projcache/sessions/<sessionId>.json`，写 `ok: true` ack；
 - 处理完删除请求文件，ack 留在目录中；
@@ -177,7 +187,7 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 - SSH 命令中的路径使用 shell 单引号转义。
 - 上传 tar 先校验本地/远端 SHA-256，再解压。
 - 同步完成后重新比对 manifest；不一致则报错。
-- `from-server` 通过 `ctx.get('agents').get(sessionId)` 检查本地目标是否 live；live 时拒绝覆盖，避免本地运行中的写入方与导入竞争。`to-server` 不再因本地 running 或服务器 live 而整体拒绝：本地快照等待 flush 并容忍尾部不完整 frame，服务器仅在目标 idle 时释放旧 live agent 并替换；服务器 running 时只延后会话快照。
+- `from-server` 逐个检查配置会话：本地 live 的会话跳过，冷会话拉取；全部 live 时返回 skipped。`to-server` 不再因本地 running 或服务器 live 而整体拒绝：本地快照等待 flush 并容忍尾部不完整 frame，服务器仅在目标 idle 时释放旧 live agent 并替换；服务器 running 时只延后该会话的快照，其他会话继续。
 - `from-server` 写回前保留 `.bak` 备份。
 - `.env` 和 `.env.*` 默认排除；GitHub token、SSH 密钥不进入仓库。
 
@@ -202,7 +212,8 @@ DSH base profile 启用 HMR 时：
 - 本地会话路径查找；
 - 插件版本一致、本地命令注册、服务器模式命令注册与进程内 attach；
 - live 会话拒绝覆盖（由手动集成测试覆盖）；
-- 自动同步：默认关闭、running/idle 触发、running 时 flush、`autoSyncWhileRunning: false`、启动补同步、同步中 follow-up、session flush 防抖、定时兜底、skipped 结果、dispose 清理。
+- 自动同步：默认关闭、running/idle 触发、running 时 flush、`autoSyncWhileRunning: false`、多会话目标、启动补同步、同步中 follow-up、session flush 防抖、定时兜底、skipped 结果、dispose 清理。
+- 多会话配置/路径：`additionalSessionIds` 规范化、`syncSessionIds` 去重、`remoteSessionFile(cfg, sessionId)` 多会话路径、服务器 refresh 挂载多个会话。
 - 会话快照与 live 释放：不完整尾帧丢弃、`findAgentLifecycleDisposer` 扫描所有 Cordis fiber、空闲 agent 释放、运行中 agent 不打断、非 ASCII 增量归档。
 - 会话保留：保护 live/pinned/archived/target/最近 N 个；仅删除超过窗口的会话；备份后删除；投影缓存清理。
 - 任务流转：默认自动执行、发送前审批、缺少审批 blocked、审批后不限制工具、任务会话创建与提示词、结果回退、产物缺失降级、超时取消、lease/重试/幂等、信号领取/ack/过期、handoff 保留清理。

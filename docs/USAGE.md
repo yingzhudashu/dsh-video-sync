@@ -9,7 +9,7 @@
 | 安装或更新同步插件 | 不需要 | 不需要（启用 HMR 时） | 不需要（`web` profile 重新组合） | 刷新已打开的页面 |
 | `/video-sync to-server` | 不需要 | 不需要 | **不需要**，插件在进程内挂载会话 | 刷新服务器页面查看新会话 |
 | 自动同步（开启后） | 不需要 | 不需要 | **不需要**，仍走进程内挂载 | 刷新服务器页面查看新内容 |
-| `/video-sync from-server` | 不需要 | 目标会话不能处于 live 状态；通常不需要重启 DSH，必要时可重启本地 DSH 且不要打开目标会话 | 不需要 | 刷新或重新打开本地会话 |
+| `/video-sync from-server` | 不需要 | 跳过本地 live 会话，只拉取冷会话 | 不需要 | 刷新或重新打开本地会话 |
 | 任务流转（`/handoff`） | 不需要 | 不需要；若更新后命令未出现，禁用再启用插件行触发重载 | 不需要 | 任务会话会出现在对应工作区，刷新页面查看 |
 | 首次手动导入（插件出现之前） | 不需要 | 不需要 | 曾为首次手动导入重启过一次 | — |
 
@@ -19,8 +19,8 @@
 - **本地 DSH 正常不需要重启。** 插件安装/更新走 profile 重新组合和 HMR；`to-server` 只读取本地工作区与会话文件。
 - **服务器 DSH 不需要重启。** 服务器插件通过 `workspaceRegistry.get(workspaceId).attachSession(sessionId)` 在现有进程中挂载会话。
 - 需要的是**刷新页面**：已打开的 DSH 页面刷新后，才会显示新注册的命令或新导入的会话。
-- `from-server` 是 handoff 操作。如果目标会话在本地 DSH 中已经是 live agent，插件会拒绝覆盖。此时需要让目标会话变冷：关闭目标会话；若关闭后 agent 仍然 live，则重启本地 DSH 后**不要打开目标会话**，再从另一个本地会话执行 `from-server`。这是本地写入安全要求，不是服务器重启，也不是电脑重启。
-- 自动同步默认关闭；开启后**本地目标会话 running 时也会持续同步文件与已完成轮次的会话快照**。它只做本地→服务器，不自动拉回。服务器端若目标会话空闲（live 但 idle），插件会在进程内释放旧句柄、替换快照并重新挂载；若服务器端正在运行，则先同步文件，会话快照延后重试。
+- `from-server` 会跳过本地 live 的会话，只拉取冷会话；如果所有配置会话都在本地 live，会返回 skipped。需要拉取某个 live 会话时，先关闭它或从另一个本地会话执行。这是本地写入安全要求，不是服务器重启，也不是电脑重启。
+- 自动同步默认关闭；开启后**本地配置的会话 running 时也会持续同步文件与已完成轮次的会话快照**。它只做本地→服务器，不自动拉回。服务器端若目标会话空闲（live 但 idle），插件会在进程内释放旧句柄、替换快照并重新挂载；若服务器端正在运行，则先同步文件，会话快照延后重试。
 
 ## 工作方式
 
@@ -90,6 +90,8 @@ C:\Users\<you>\Documents\dsh-video-sync
     serverRoot: /var/lib/deepseekharness/视频制作
     serverCwd: /var/lib/deepseekharness/视频制作
     sessionId: session-...
+    additionalSessionIds:
+      - session-...
     localWorkspaceId: ...
     serverWorkspaceId: ...
     incremental: true
@@ -118,6 +120,7 @@ C:\Users\<you>\Documents\dsh-video-sync
 | `localRoot` / `localCwd` | 本地工作区路径和会话 header 的 `cwd` |
 | `serverRoot` / `serverCwd` | 服务器工作区路径和会话 header 的 `cwd` |
 | `sessionId` | 要同步的 DSH 会话 ID |
+| `additionalSessionIds` | 额外要加入同步队列的会话 ID 列表；主 `sessionId` 始终在队列中 |
 | `localWorkspaceId` / `serverWorkspaceId` | 本地/服务器工作区 ID |
 | `serverSessionRoot` | 服务器 DSH 会话根目录 |
 | `serverSessionProjectDir` | 服务器 DSH 为工作区路径编码出的 session 子目录 |
@@ -206,8 +209,8 @@ C:\Users\<you>\Documents\dsh-video-sync
 
 触发逻辑：
 
-1. 监听 `agent/status`：目标会话进入 `running` 或 `idle` 后，等待 `autoSyncDebounceMs`（默认 2 秒）再执行 `to-server`。
-2. 监听 `session-persistence/flush`：目标会话的持久化日志发生变化时标记 dirty，并在 running 或 idle 时都可防抖触发。
+1. 监听 `agent/status`：任意配置会话进入 `running` 或 `idle` 后，等待 `autoSyncDebounceMs`（默认 2 秒）再执行 `to-server`。
+2. 监听 `session-persistence/flush`：任意配置会话的持久化日志发生变化时标记 dirty，并在 running 或 idle 时都可防抖触发。
 3. 启动补同步：插件启动/重载后等待 `autoSyncStartDelayMs`（默认 5 秒）执行一次，立即追平。
 4. 定时兜底：每 `autoSyncIntervalMinutes`（默认 15 分钟）执行一次，用于捕获不产生会话事件的本地工作区文件变化，running 时也生效。
 
@@ -220,7 +223,7 @@ C:\Users\<you>\Documents\dsh-video-sync
 
 保护：
 
-- 默认在目标本地会话 `running` 时继续同步；`autoSyncWhileRunning: false` 可恢复旧的暂停行为；
+- 默认在配置会话 `running` 时继续同步；`autoSyncWhileRunning: false` 可恢复旧的暂停行为；
 - 同一时间只允许一个同步操作，手动 `/video-sync to-server` / `from-server` 也共用这个锁；
 - 两次自动尝试之间至少间隔 `autoSyncMinIntervalMs`（默认 30 秒）；
 - 同步进行中到达的新触发会合并为一次 follow-up；
@@ -228,7 +231,25 @@ C:\Users\<you>\Documents\dsh-video-sync
 - 自动同步只在本地 DSH 进程运行期间生效。DSH 关闭后不会触发；需要脱离 DSH 的定时任务，要另外做独立 CLI + 系统计划任务；
 - 单写者原则仍然有效：自动同步开启时，不要在服务器端同时编辑同一会话；服务器端若正在运行，插件只同步文件、不替换会话。
 
-`/video-sync status` 会显示 `auto sync: enabled/disabled`、目标是否 running/syncing、上次成功时间和上次错误。
+`/video-sync status` 会显示 `auto sync: enabled/disabled`、配置会话数量、running/syncing 状态、上次成功时间和上次错误。
+
+## 把新会话加入同步队列（v1.7.0）
+
+工作区文件本来就是共享同步的；新会话需要加入的是**会话历史快照队列**。v1.7.0 支持一个主会话加多个额外会话：
+
+1. 找到新会话的 ID。本地会话文件位于 `C:\Users\16785\.dsh\sessions\<workspace>\<sessionId>\`，目录名就是 `session-...`。
+2. 在本地 profile 的 `video-generator-sync` 配置里加入：
+
+```yaml
+additionalSessionIds:
+  - session-63ed714f-0c9c-4763-9f21-f784a4560a83
+```
+
+3. 在服务器 profile 的同一插件配置里也加入同一个 `additionalSessionIds`，这样服务器重启后也会自动挂载，并且保留/清理策略会保护它。
+4. 重载插件（Plugins 里禁用再启用 `include:video-generator-sync`），启动 5 秒补同步会把新会话上传并挂载到服务器工作区。
+5. 用 `/video-sync status` 检查 `configured sessions` 数量；服务器工作区应出现该会话。
+
+同步顺序：每轮先同步一次共享文件，再按 `sessionId`、`additionalSessionIds` 的顺序逐个上传会话快照；服务器逐个替换并挂载。某个服务器会话正在运行时只延后它自己的快照，其他会话和文件继续同步。保留策略和手动清理都会拒绝删除任何已配置的同步会话。
 
 ## 任务流转（Handoff）
 
@@ -370,17 +391,17 @@ DSH 会把已经打开的服务器会话保留在内存中并持有 `session.loc
 ### 服务器 → 本地
 
 1. 确保本地目标会话是冷的（没有 live agent）。
-2. 在本地另一个会话执行 `/video-sync from-server`；不要在当前正在使用的目标会话里直接执行。
+2. 在本地另一个会话执行 `/video-sync from-server`；插件会跳过本地 live 的会话，只拉取冷会话。
 3. 插件拉取变化的文件、空目录和会话文件，写回本地会话目录，并保留 `.bak` 备份。
 4. 刷新本地 DSH 页面或重新打开目标会话。
 
-如果提示 `target session is currently live in local DSH`，说明本地仍持有目标会话。关闭目标会话；若仍不行，重启本地 DSH 后不要打开目标会话，再从另一个会话拉取。电脑本身不需要重启，服务器也不需要重启。
+`from-server` 会跳过本地 live 的会话；如果所有配置会话都在本地 live，会返回 skipped。关闭需要拉取的会话，或从另一个本地会话执行；电脑本身不需要重启，服务器也不需要重启。
 
 ## 增量同步与首次传输
 
 - 首次同步当前约 384 MB 的工作区需要完整传输；在这条连接上实测约 11 分钟。
 - 之后的 `to-server` 只传变化文件和会话日志；实测无文件变化时约 8 秒。
-- `from-server` 同样只拉取与服务器不同的文件；目标目录中本地独有的文件不会被删除。
+- `from-server` 同样只拉取与服务器不同的文件；目标目录中本地独有的文件不会被删除；每个配置会话分别处理，live 的会话跳过。
 - 空目录会作为 manifest 条目同步。
 - 传输完成后会重新读取目标 manifest 并比对；不一致会报错，不会假装成功。
 - 不删除目标端独有的文件，不跟随符号链接。需要精确镜像时，请另行清理目标端独有文件。
@@ -411,7 +432,7 @@ GitHub Actions 会在 Node.js 24 上运行相同测试。
   - 会话 header 的 `cwd` 正确映射回本地；
   - live 目标会话会被拒绝覆盖；
 - 排除的配音/模型/试听目录、`output/`、`tmp/archive/` 均未出现在服务器同步目录。
-- 自动同步单元测试覆盖：running/idle 触发、running 时 flush、`autoSyncWhileRunning: false`、session flush 防抖、启动补同步、同步中 follow-up、15 分钟定时兜底、并发/跳过结果、dispose 清理。
+- 自动同步单元测试覆盖：running/idle 触发、running 时 flush、`autoSyncWhileRunning: false`、多会话目标、session flush 防抖、启动补同步、同步中 follow-up、15 分钟定时兜底、并发/跳过结果、dispose 清理。
 - 会话快照测试覆盖：不完整尾帧丢弃、空闲 live agent 释放、运行中 agent 不打断、非 ASCII/含空格文件名的增量归档。
 - 任务流转单元测试覆盖：默认自动执行、发送前审批、缺少审批 blocked、审批后不限制工具、任务会话创建与提示词投递、结果回退、产物缺失降级、超时取消、lease/重试/幂等、拉取信号领取/ack/过期、handoff 保留清理。
 - 任务流转单元测试还覆盖：agent 作用域/global prepend 审批监听、插件重载后接管运行中任务、`/handoff cancel` 和取消控制文件。
@@ -423,7 +444,7 @@ GitHub Actions 会在 Node.js 24 上运行相同测试。
   - 缺少审批的任务被标记 `blocked`，未创建会话、未调用模型；
   - 服务器插件 `1.5.0` 热加载，MainPID 不变、`NRestarts=0`。
 - 文件链接修复：服务器会话中旧的本机完整路径为 0；`present` 交付路径和 Markdown 链接已改写为服务器工作区路径。
-- 服务器 live 会话保护：v1.3.2 在覆盖前检查 `session.lock`，避免服务器页面保留旧内存历史。
+- 服务器 live 会话处理：v1.6.0 起空闲 live 会话在进程内释放并替换；v1.7.0 支持多个配置会话逐个替换/挂载。
 - 视频预览：Client 视频渲染器在本地页面注册为 active；Range/HEAD/206/416 路由测试通过。
 
 ## 故障排查
@@ -440,9 +461,9 @@ GitHub Actions 会在 Node.js 24 上运行相同测试。
 systemctl show deepseekharness.service -p MainPID -p ActiveState -p NRestarts
 ```
 
-### `from-server` 报 target session is currently live
+### `from-server` 报 all configured sessions are live
 
-这是保护机制。目标会话在本地 DSH 中仍被加载。关闭目标会话，或重启本地 DSH 后不要打开它，再从另一个会话执行。不要强行覆盖 live 会话文件。
+这是保护机制。配置的会话在本地 DSH 中仍被加载时会被跳过；关闭需要拉取的会话，或从另一个本地会话执行。不要强行覆盖 live 会话文件。
 
 ### 首次同步很慢
 
