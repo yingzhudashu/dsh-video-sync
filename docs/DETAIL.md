@@ -10,6 +10,7 @@
 | `lib/config.js` | 默认配置、配置合并、版本号、平台相关 `tar` 命令 |
 | `lib/session.js` | 查找本地/服务器会话文件；扫描 zstd frames；只重写 header frame |
 | `lib/manifest.js` | 排除规则、本地/远端 manifest、SHA-256、差异比较、服务器 Python 脚本生成 |
+| `lib/auto-sync.js` | 可选自动同步：会话 idle / session flush 触发、定时兜底、并发与 running 保护 |
 | `test/*.test.js` | Node 内置测试运行器的单元测试 |
 
 ## 会话文件重映射
@@ -58,6 +59,21 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 
 触发器使用 `.tmp` 文件加 `mv -f` 原子替换；`busy` 标志避免重入。该流程不重启 DSH 进程。
 
+## 自动同步（本地 → 服务器，默认关闭）
+
+`autoSync: true` 时，`applyLocal` 安装 `installAutoSync`：
+
+- 监听 `agent/status`：目标 `sessionId` 从 `running` 进入 `idle` 后，防抖 `autoSyncDebounceMs` 触发 `to-server`；
+- 监听 `session-persistence/flush`：`sessionIds` 包含目标会话时标记 dirty，若 idle 则防抖触发；
+- 监听 `agent/disposed`：目标离开 registry 时把 running 状态置为 false，不取消已排队的同步；
+- `setInterval`：每 `autoSyncIntervalMinutes` 分钟触发一次兜底同步，用于捕获不产生会话事件的工作区文件变化；
+- 目标 running 时跳过；同一时间只允许一个同步；手动 `to-server` / `from-server` 共用同一个 gate；
+- 两次自动尝试之间至少间隔 `autoSyncMinIntervalMs`；
+- 只做本地→服务器，不做自动拉回；自动同步只在本地 DSH 进程运行期间存在；
+- 插件卸载时通过 `ctx.effect` 清理监听器和定时器。
+
+`/video-sync status` 会展示自动同步启用状态、目标 running/syncing、上次成功时间和上次错误。
+
 ## 安全与失败处理
 
 - SSH 命令中的路径使用 shell 单引号转义。
@@ -86,6 +102,7 @@ DSH base profile 启用 HMR 时：
 - zstd frame 扫描、header 重映射、id 校验、后续 frame 不变；
 - 本地会话路径查找；
 - 插件版本一致、本地命令注册、服务器模式命令注册与进程内 attach；
-- live 会话拒绝覆盖（由手动集成测试覆盖）。
+- live 会话拒绝覆盖（由手动集成测试覆盖）；
+- 自动同步：默认关闭、idle 触发、running 跳过、session flush 防抖、定时兜底、skipped 结果、dispose 清理。
 
 真实 SSH/DSH 集成验证记录见仓库根目录的发布记录和 `docs/USAGE.md`。

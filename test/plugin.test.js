@@ -8,11 +8,18 @@ import { apply, name, inject, VERSION } from '../index.js';
 function makeCtx(services = {}) {
   const commands = new Map();
   const disposers = [];
+  const handlers = new Map();
   return {
     commands,
     disposers,
+    handlers,
     ctx: {
       get(key) { return services[key]; },
+      on(event, handler) {
+        if (!handlers.has(event)) handlers.set(event, new Set());
+        handlers.get(event).add(handler);
+        return () => handlers.get(event)?.delete(handler);
+      },
       effect(fn) {
         const dispose = fn();
         if (typeof dispose === 'function') disposers.push(dispose);
@@ -49,6 +56,18 @@ test('local mode registers the slash command and validates usage', async () => {
   }
 });
 
+test('autoSync installs the session and persistence listeners', async () => {
+  const { ctx, handlers, disposers } = makeCtx({ agents: { get: () => undefined } });
+  try {
+    apply(ctx, { mode: 'local', autoSync: true, autoSyncIntervalMinutes: 0, autoSyncDebounceMs: 5, autoSyncMinIntervalMs: 0 });
+    assert.ok(handlers.get('agent/status')?.size);
+    assert.ok(handlers.get('session-persistence/flush')?.size);
+    assert.ok(handlers.get('agent/disposed')?.size);
+  } finally {
+    for (const dispose of disposers.reverse()) dispose();
+  }
+});
+
 test('server mode registers the command and attaches a delivered session in-process', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-video-sync-server-'));
   const sessionId = 'session-test';
@@ -80,7 +99,7 @@ test('server mode registers the command and attaches a delivered session in-proc
     assert.deepEqual(workspace.sessionIds, [sessionId]);
     const status = await command.handler({ rawInput: 'status', agent: {}, attachments: [] });
     assert.match(status.text, /attached: yes/);
-    assert.match(status.text, /plugin: @local\/video-generator-sync 1\.1\.0/);
+    assert.match(status.text, /plugin: @local\/video-generator-sync 1\.2\.0/);
   } finally {
     for (const dispose of disposers.reverse()) dispose();
     fs.rmSync(root, { recursive: true, force: true });

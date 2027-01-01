@@ -1,6 +1,6 @@
 {
   "name": "@local/video-generator-sync",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "description": "Synchronize the VideoGenerator workspace and its DSH session between the local desktop and the server without restarting the server DSH process.",
@@ -21,7 +21,7 @@
   ],
   "scripts": {
     "test": "node --test",
-    "check": "node --check index.js && node --check lib/config.js && node --check lib/session.js && node --check lib/manifest.js"
+    "check": "node --check index.js && node --check lib/config.js && node --check lib/session.js && node --check lib/manifest.js && node --check lib/auto-sync.js"
   },
   "exports": {
     ".": "./index.js",

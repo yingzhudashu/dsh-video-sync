@@ -12,6 +12,7 @@ The main design goal is a **restart-free handoff**: installing or updating the p
 - **Server-side hot attach**: the server plugin calls `workspaceRegistry.get(workspaceId).attachSession(sessionId)` in-process. No server DSH restart is needed.
 - **Safe handoff**: `from-server` refuses to overwrite a target session that is live in the local DSH process.
 - **HMR-friendly**: plugin install/update is a profile recomposition. With the base profile's HMR enabled, no DSH process restart is needed.
+- **Optional automatic local-to-server sync**: after the target local session goes idle, and on a configurable timer as a fallback. Off by default; it never auto-pulls and skips while the local target is running.
 - Small dependency footprint: Node.js built-ins only; server manifest uses Python 3.
 - Portable unit tests and a GitHub Actions workflow.
 
@@ -62,6 +63,35 @@ Server:
 - `from-server` — pulls changed files/directories and the session back to the local workspace. It is a handoff operation: the target session must not be live in the local DSH.
 - `status` — reports local/remote workspace sizes, session presence and trigger state.
 
+## Automatic sync (opt-in)
+
+Set `autoSync: true` in the plugin config to enable local-to-server automatic sync. It is off by default because the single-writer rule still applies: do not run the same session on the server while the local side is automatically writing it.
+
+Triggers:
+
+- `agent/status`: when the configured local session transitions from `running` to `idle`, a sync is scheduled after `autoSyncDebounceMs` (default 2 s).
+- `session-persistence/flush`: a durable local session log change marks the target dirty and schedules a debounced sync when idle.
+- Timer: every `autoSyncIntervalMinutes` (default 15 minutes), a sync runs as a fallback for workspace-only changes.
+
+Guards:
+
+- skipped while the target local agent is `running`;
+- one sync operation at a time (manual commands share the same gate);
+- minimum spacing `autoSyncMinIntervalMs` (default 30 s);
+- only local → server; `from-server` remains manual;
+- auto sync only runs while the local DSH process is running.
+
+```yaml
+- id: video-generator-sync
+  config:
+    autoSync: true
+    autoSyncDebounceMs: 2000
+    autoSyncMinIntervalMs: 30000
+    autoSyncIntervalMinutes: 15
+```
+
+`/video-sync status` shows whether auto sync is enabled, whether the target is running/syncing, the last success time, and the last error.
+
 ## Restart and refresh behavior
 
 - **Server DSH:** no restart for plugin installation, plugin updates, or session import. The server plugin uses the in-process workspace registry. Verify with `systemctl show deepseekharness.service -p MainPID -p NRestarts`.
@@ -98,6 +128,10 @@ Defaults live in [lib/config.js](lib/config.js) and can be overridden through th
     localWorkspaceId: ...
     serverWorkspaceId: ...
     incremental: true
+    autoSync: true
+    autoSyncDebounceMs: 2000
+    autoSyncMinIntervalMs: 30000
+    autoSyncIntervalMinutes: 15
 ```
 
 `incremental: false` forces the original full tar transfer and is useful for troubleshooting.
@@ -121,7 +155,7 @@ npm test
 npm run check
 ```
 
-The unit tests cover manifest hashing/diffing, empty-directory handling, session frame remapping, live-session refusal and plugin command registration. The GitHub Actions workflow runs the same tests on Node.js 24.
+The unit tests cover manifest hashing/diffing, empty-directory handling, session frame remapping, live-session refusal, auto-sync triggers/guards/timers and plugin command registration. The GitHub Actions workflow runs the same tests on Node.js 24.
 
 Manual integration tests against a real server are described in [docs/USAGE.md](docs/USAGE.md#测试).
 

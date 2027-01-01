@@ -8,6 +8,7 @@
 |---|---|---|---|---|
 | 安装或更新同步插件 | 不需要 | 不需要（启用 HMR 时） | 不需要（`web` profile 重新组合） | 刷新已打开的页面 |
 | `/video-sync to-server` | 不需要 | 不需要 | **不需要**，插件在进程内挂载会话 | 刷新服务器页面查看新会话 |
+| 自动同步（开启后） | 不需要 | 不需要 | **不需要**，仍走进程内挂载 | 刷新服务器页面查看新内容 |
 | `/video-sync from-server` | 不需要 | 目标会话不能处于 live 状态；通常不需要重启 DSH，必要时可重启本地 DSH 且不要打开目标会话 | 不需要 | 刷新或重新打开本地会话 |
 | 首次手动导入（插件出现之前） | 不需要 | 不需要 | 曾为首次手动导入重启过一次 | — |
 
@@ -18,6 +19,7 @@
 - **服务器 DSH 不需要重启。** 服务器插件通过 `workspaceRegistry.get(workspaceId).attachSession(sessionId)` 在现有进程中挂载会话。
 - 需要的是**刷新页面**：已打开的 DSH 页面刷新后，才会显示新注册的命令或新导入的会话。
 - `from-server` 是 handoff 操作。如果目标会话在本地 DSH 中已经是 live agent，插件会拒绝覆盖。此时需要让目标会话变冷：关闭目标会话；若关闭后 agent 仍然 live，则重启本地 DSH 后**不要打开目标会话**，再从另一个本地会话执行 `from-server`。这是本地写入安全要求，不是服务器重启，也不是电脑重启。
+- 自动同步默认关闭，开启后也不会在本地目标会话 running 时上传；它只做本地→服务器，不自动拉回。
 
 ## 工作方式
 
@@ -89,6 +91,10 @@ C:\Users\<you>\Documents\dsh-video-sync
     localWorkspaceId: ...
     serverWorkspaceId: ...
     incremental: true
+    autoSync: true
+    autoSyncDebounceMs: 2000
+    autoSyncMinIntervalMs: 30000
+    autoSyncIntervalMinutes: 15
 ```
 
 常用配置：
@@ -105,6 +111,10 @@ C:\Users\<you>\Documents\dsh-video-sync
 | `syncDirs` | 需要同步的相对目录 |
 | `exclude` | 排除模式（按路径段匹配，支持 `*`） |
 | `incremental` | `false` 时强制全量 tar 传输，用于排查问题 |
+| `autoSync` | 是否开启自动本地→服务器同步，默认 `false` |
+| `autoSyncDebounceMs` | 回合结束/日志 flush 后的防抖毫秒数，默认 2000 |
+| `autoSyncMinIntervalMs` | 两次自动尝试的最小间隔，默认 30000 |
+| `autoSyncIntervalMinutes` | 定时兜底间隔（分钟），默认 15；0 关闭定时器 |
 
 ## 命令
 
@@ -123,7 +133,37 @@ C:\Users\<you>\Documents\dsh-video-sync
 /video-sync refresh
 ```
 
-`status` 会输出插件版本、本地/远端大小、会话文件和触发器状态。`refresh` 重新把配置的会话挂到配置的工作区。
+`status` 会输出插件版本、本地/远端大小、会话文件、触发器状态和自动同步状态。`refresh` 重新把配置的会话挂到配置的工作区。
+
+## 自动同步（可选，默认关闭）
+
+确认采用“回合结束同步 + 15 分钟兜底”后，在本地插件配置中开启：
+
+```yaml
+- id: video-generator-sync
+  config:
+    autoSync: true
+    autoSyncDebounceMs: 2000
+    autoSyncMinIntervalMs: 30000
+    autoSyncIntervalMinutes: 15
+```
+
+触发逻辑：
+
+1. 监听 `agent/status`：配置的目标会话从 `running` 变为 `idle` 后，等待 `autoSyncDebounceMs`（默认 2 秒）再执行 `to-server`。
+2. 监听 `session-persistence/flush`：目标会话的持久化日志发生变化时标记 dirty，并在 idle 时防抖触发。
+3. 定时兜底：每 `autoSyncIntervalMinutes`（默认 15 分钟）执行一次，用于捕获不产生会话事件的本地工作区文件变化。
+
+保护：
+
+- 目标本地会话处于 `running` 时跳过；
+- 同一时间只允许一个同步操作，手动 `/video-sync to-server` / `from-server` 也共用这个锁；
+- 两次自动尝试之间至少间隔 `autoSyncMinIntervalMs`（默认 30 秒）；
+- 只做本地→服务器，不做自动拉回；
+- 自动同步只在本地 DSH 进程运行期间生效。DSH 关闭后不会触发；需要脱离 DSH 的定时任务，要另外做独立 CLI + 系统计划任务；
+- 单写者原则仍然有效：自动同步开启时，不要在服务器端同时编辑同一会话。
+
+`/video-sync status` 会显示 `auto sync: enabled/disabled`、目标是否 running/syncing、上次成功时间和上次错误。
 
 ## 推荐流程（交替式单写者）
 
@@ -179,6 +219,7 @@ GitHub Actions 会在 Node.js 24 上运行相同测试。
   - 会话 header 的 `cwd` 正确映射回本地；
   - live 目标会话会被拒绝覆盖；
 - 排除的配音/模型/试听目录、`output/`、`tmp/archive/` 均未出现在服务器同步目录。
+- 自动同步单元测试覆盖：回合结束触发、running 时跳过、session flush 防抖、15 分钟定时兜底、并发/跳过结果、dispose 清理。
 
 ## 故障排查
 

@@ -6,6 +6,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { pipeline } from 'node:stream/promises';
 import { VERSION, TAR, configOf } from './lib/config.js';
 import { localSessionFile, remoteSessionFile, remapSession } from './lib/session.js';
+import { installAutoSync } from './lib/auto-sync.js';
 import {
   selectedLocalPaths,
   buildLocalManifest,
@@ -325,7 +326,7 @@ async function syncFromServer(ctx, cfg) {
   }
 }
 
-function statusLocal(cfg) {
+function statusLocal(cfg, auto = null) {
   const lines = [];
   lines.push(`plugin: @local/video-generator-sync ${VERSION}`);
   lines.push(`local root: ${cfg.localRoot} (${fs.existsSync(cfg.localRoot) ? 'present' : 'missing'})`);
@@ -334,6 +335,14 @@ function statusLocal(cfg) {
     lines.push(`local session: ${file} (${fs.statSync(file).size} bytes)`);
   } catch (error) {
     lines.push(`local session: ${String(error?.message || error)}`);
+  }
+  if (auto) {
+    const state = auto.getState();
+    lines.push(`auto sync: enabled (interval ${state.intervalMinutes}m, debounce ${state.debounceMs}ms, running=${state.running}, syncing=${state.syncing})`);
+    if (state.lastSuccessAt) lines.push(`last auto sync: ${state.lastSuccessAt}`);
+    if (state.lastError) lines.push(`last auto sync error: ${state.lastError}`);
+  } else {
+    lines.push('auto sync: disabled');
   }
   try {
     const out = ssh(cfg.server, `sudo -n du -sh ${shellQuote(cfg.serverRoot)} 2>/dev/null; sudo -n test -f ${shellQuote(remoteSessionFile(cfg))} && echo 'server session: present' || echo 'server session: missing'; sudo -n test -f ${shellQuote(path.posix.join(cfg.serverRoot, '.dsh-sync', 'attach.json'))} && echo 'trigger: present' || echo 'trigger: absent'`);
@@ -344,7 +353,24 @@ function statusLocal(cfg) {
   return lines.join('\n');
 }
 
+function createSyncGate() {
+  let busy = false;
+  return {
+    get busy() { return busy; },
+    async run(operation) {
+      if (busy) return { kind: 'skipped', text: 'another sync operation is already running' };
+      busy = true;
+      try { return await operation(); } finally { busy = false; }
+    },
+  };
+}
+
 function applyLocal(ctx, cfg) {
+  const gate = createSyncGate();
+  let auto = null;
+  if (cfg.autoSync) {
+    auto = installAutoSync(ctx, cfg, () => gate.run(() => syncToServer(ctx, cfg)), log);
+  }
   ctx.effect(() => ctx.commands.register({
     name: 'video-sync',
     description: 'Sync VideoGenerator workspace and session between local DSH and the server',
@@ -352,9 +378,15 @@ function applyLocal(ctx, cfg) {
     handler: async (invocation) => {
       const action = invocation.rawInput.trim().toLowerCase() || 'status';
       try {
-        if (action === 'to-server') return await syncToServer(ctx, cfg);
-        if (action === 'from-server') return await syncFromServer(ctx, cfg);
-        if (action === 'status') return { kind: 'success', text: statusLocal(cfg) };
+        if (action === 'to-server') {
+          const result = await gate.run(() => syncToServer(ctx, cfg));
+          return result.kind === 'skipped' ? { kind: 'error', text: result.text } : result;
+        }
+        if (action === 'from-server') {
+          const result = await gate.run(() => syncFromServer(ctx, cfg));
+          return result.kind === 'skipped' ? { kind: 'error', text: result.text } : result;
+        }
+        if (action === 'status') return { kind: 'success', text: statusLocal(cfg, auto) };
         return { kind: 'error', text: 'Usage: /video-sync [to-server|from-server|status]' };
       } catch (error) {
         return { kind: 'error', text: `video-sync failed: ${String(error?.message || error)}` };
