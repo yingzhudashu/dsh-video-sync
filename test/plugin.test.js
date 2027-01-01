@@ -9,6 +9,7 @@ function makeCtx(services = {}) {
   const commands = new Map();
   const disposers = [];
   const handlers = new Map();
+  const injectCalls = [];
   const defaults = {
     connection: { fetch: { register() { return () => {}; } } },
     fs: { resolve: async () => ({}), stat: async () => undefined, readByteRange: async () => new Uint8Array() },
@@ -18,6 +19,7 @@ function makeCtx(services = {}) {
     commands,
     disposers,
     handlers,
+    injectCalls,
     ctx: {
       get(key) { return allServices[key]; },
       on(event, handler) {
@@ -35,6 +37,12 @@ function makeCtx(services = {}) {
           commands.set(definition.name, definition);
           return () => commands.delete(definition.name);
         },
+      },
+      inject(deps, callback) {
+        injectCalls.push(deps);
+        const child = { ...this };
+        callback(child);
+        return child;
       },
     },
   };
@@ -87,7 +95,7 @@ test('server mode registers the command and attaches a delivered session in-proc
     async attachSession(id) { if (!this.sessionIds.includes(id)) this.sessionIds.push(id); },
   };
   const registry = { get: (id) => (id === 'workspace-test' ? workspace : undefined) };
-  const { ctx, commands, disposers } = makeCtx({ workspaceRegistry: registry });
+  const { ctx, commands, disposers, injectCalls } = makeCtx({ workspaceRegistry: registry });
   try {
     apply(ctx, {
       mode: 'server',
@@ -98,6 +106,7 @@ test('server mode registers the command and attaches a delivered session in-proc
       sessionId,
       pollMs: 100000,
     });
+    assert.ok(injectCalls.some((deps) => deps.includes('workspaceRegistry')));
     const command = commands.get('video-sync');
     assert.ok(command);
     assert.ok(commands.get('handoff'));
@@ -106,7 +115,7 @@ test('server mode registers the command and attaches a delivered session in-proc
     assert.deepEqual(workspace.sessionIds, [sessionId]);
     const status = await command.handler({ rawInput: 'status', agent: {}, attachments: [] });
     assert.match(status.text, /attached: yes/);
-    assert.match(status.text, /plugin: @local\/video-generator-sync 1\.5\.0/);
+    assert.match(status.text, /plugin: @local\/video-generator-sync 1\.5\.1/);
   } finally {
     for (const dispose of disposers.reverse()) dispose();
     fs.rmSync(root, { recursive: true, force: true });

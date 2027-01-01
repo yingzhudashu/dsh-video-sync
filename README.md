@@ -16,6 +16,7 @@ The main design goal is a **restart-free handoff**: installing or updating the p
 - **Relocatable file links**: when a session moves between the local and server workspaces, recorded workspace paths are rewritten in both directions (Markdown links/images, `present` deliverables, tool result paths and tool arguments). The session header `cwd` and the file links stay consistent.
 - **Built-in video preview** in the Sidebar for `.mp4`, `.m4v`, `.webm`, `.mov`, `.ogv` and `.ogg`, in both Desktop and Web, using an authenticated range-capable `/api/video` route.
 - **Server session retention** (opt-in, enabled in the server profile): keep recent sessions, never delete live/pinned/archived/target sessions, back up before deletion, and prune old backups. See [RETENTION.md](docs/RETENTION.md).
+- **Guarded manual session cleanup (v1.5.1):** explicit `.dsh-sync/delete-session/*.json` requests delete cold test sessions through the workspace registry; the main target and pinned sessions are refused, and live sessions are archived and deferred until the next DSH start. See [RETENTION.md](docs/RETENTION.md).
 - **Bidirectional task handoff**: task books, durable state, dedicated task sessions, results, attachments and artifacts move through two one-way spools. Auto-execution is on by default; approval is completed by the sender before handoff, and an approved task may use every tool and method needed to finish. Local machines poll a server-written pull signal, so all bulk transfer stays locally initiated. See [HANDOFF.md](docs/HANDOFF.md).
 - Small dependency footprint: Node.js built-ins only; server manifest uses Python 3.
 - Portable unit tests and a GitHub Actions workflow.
@@ -239,7 +240,7 @@ npm test
 npm run check
 ```
 
-The unit tests cover manifest hashing/diffing, empty-directory handling, session frame/path remapping, live-session refusal, auto-sync triggers/guards/timers, video range serving, Client renderer registration, session retention selection/backup/deletion, handoff approval/lease/signal/executor/poller behavior, handoff retention and plugin command registration. The GitHub Actions workflow runs the same tests on Node.js 24.
+The unit tests cover manifest hashing/diffing, empty-directory handling, session frame/path remapping, live-session refusal, auto-sync triggers/guards/timers, video range serving, Client renderer registration, session retention selection/backup/deletion, handoff approval/lease/signal/executor/poller behavior, handoff retention, guarded manual session cleanup and plugin command registration. The GitHub Actions workflow runs the same tests on Node.js 24.
 
 Manual integration tests against a real server are described in [docs/USAGE.md](docs/USAGE.md#测试).
 

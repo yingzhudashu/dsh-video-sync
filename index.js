@@ -11,6 +11,7 @@ import { applyVideoRoute } from './lib/video-route.js';
 import { installSessionRetention, runSessionRetention, formatRetentionReport } from './lib/session-retention.js';
 import { installHandoffExecutor } from './lib/handoff-executor.js';
 import { installHandoffPoller } from './lib/handoff-poller.js';
+import { installSessionCleanup } from './lib/session-cleanup.js';
 import {
   SPOOLS,
   attachmentsRelDir,
@@ -1308,6 +1309,10 @@ function applyLocal(ctx, cfg) {
   } catch (error) {
     log('handoff initialization failed', String(error?.message || error));
   }
+  const cleanupRegistry = ctx.get?.('workspaceRegistry');
+  if (cleanupRegistry) {
+    installSessionCleanup(ctx, cfg, cfg.localRoot, process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), cleanupRegistry, log);
+  }
   ctx.effect(() => ctx.commands.register({
     name: 'video-sync',
     description: 'Sync VideoGenerator workspace and session between local DSH and the server',
@@ -1354,6 +1359,7 @@ function applyServer(ctx, cfg) {
   } catch (error) {
     log('handoff initialization failed', String(error?.message || error));
   }
+  installSessionCleanup(ctx, cfg, cfg.serverRoot, path.dirname(cfg.serverSessionRoot), registry, log);
   const triggerPath = path.posix.join(cfg.serverRoot, '.dsh-sync', 'attach.json');
   const ackPath = path.posix.join(cfg.serverRoot, '.dsh-sync', 'attach-result.json');
   try { fs.mkdirSync(path.dirname(triggerPath), { recursive: true }); } catch {}
@@ -1438,6 +1444,17 @@ function applyServer(ctx, cfg) {
 export function apply(ctx, config) {
   const cfg = configOf(config);
   applyVideoRoute(ctx, log);
-  if (cfg.mode === 'server') applyServer(ctx, cfg);
-  else applyLocal(ctx, cfg);
+  if (cfg.mode === 'server') {
+    // workspaceRegistry is provided by a later-loaded plugin; wait for it
+    // instead of failing activation when DSH starts from cold.
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['workspaceRegistry'], (serverCtx) => {
+        applyServer(serverCtx, cfg);
+      });
+    } else {
+      applyServer(ctx, cfg);
+    }
+  } else {
+    applyLocal(ctx, cfg);
+  }
 }

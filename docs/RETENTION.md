@@ -82,6 +82,35 @@
 | `handoffSignalTtlMinutes` | `10080` | 信号有效期（7 天） |
 | `handoffSignalRecoveryMinutes` | `5` | 服务器补写缺失信号的间隔 |
 
+## 手动删除测试会话（v1.5.1）
+
+自动保留只处理超过 30 天的冷会话；测试会话通常很新，且可能仍被 live Agent 持有写句柄，自动策略不会删除它们。v1.5.1 提供显式、受保护的清理控制：
+
+- 请求目录：`<workspace>/.dsh-sync/delete-session/`；
+- 请求文件：`<requestId>.json`，字段 `sessionId`、`reason`，可选 `archiveLive: true`；
+- 插件每 3 秒扫描；本地和服务器都支持；
+- 保护规则：
+  - 拒绝配置的主目标 `sessionId`；
+  - 拒绝 pinned 会话；
+  - live 会话不会被删除；
+- 对 live 会话：
+  - 若 `archiveLive: true`，调用 `workspaceRegistry.archiveSession(sessionId, { stopActivity: true })` 隐藏会话；
+  - 请求文件保留；下次 DSH 启动后会话变冷，插件自动调用 `workspaceRegistry.deleteSession(sessionId)` 删除；
+  - 如果未设置 `archiveLive`，只保留请求、不归档；
+- 对冷会话：直接删除，清理投影缓存，写 `ok: true` 的 ack；
+- 请求处理完成后删除，ack 留在同目录，便于审计；
+- 为什么需要 DSH 重启：live Agent 持有会话写句柄，`workspaceRegistry.deleteSession` 会拒绝；无法在不释放 Agent 的情况下安全删除。服务器/本地 DSH 重启后，清理控制会自动完成删除。
+
+示例请求：
+
+```json
+{
+  "sessionId": "session-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+  "reason": "cleanup test sessions",
+  "archiveLive": true
+}
+```
+
 ## 手动命令（服务器端）
 
 ```text
@@ -99,10 +128,10 @@
 
 ## 当前结果
 
-- 当前 4 个会话的最新修改时间均在 2026-12-31 至 2027-01-01，全部在 30 天窗口内；
-- 2027-01-01 下午的验收测试在服务器新增了 8 个任务专用会话（5 个 `done`、3 个取消后标记 `failed`），本地新增了 3 个任务会话（2 个 `done`、1 个取消后标记 `failed`）；它们都在 30 天窗口内，且属于任务审计记录，暂不清理；
-- 因此本次审计**没有符合条件的旧会话，未删除任何会话**；
-- 已建立自动策略，后续超过 30 天且未被保护/固定/归档的会话会按上述规则清理。
+- 2027-01-01 16:40 清理后，服务器只剩主目标会话 `session-fcd0e2db-bb3e-4092-bc79-f0600ad5c3a3`；服务器“视频制作”工作区只保留该会话，“测试”工作区为空；DSH 状态约 10 MB。
+- 本地 VideoGenerator 工作区保留主目标 `session-fcd0e2db-...`；3 个测试任务会话已归档并写入下次启动删除请求，位于 `D:\AIhub\VideoGenerator\.dsh-sync\delete-session\`，在下次本地 DSH 启动时自动删除。
+- 验收阶段的服务器/本地 handoff 任务记录、信号、ack 和 `handoff-smoke*` 测试产物已清理；测试会话/任务记录不再占用服务器空间。
+- 自动保留策略仍有效：后续超过 30 天且未被保护/固定/归档的冷会话会按上述规则清理。
 
 ## 不在自动清理范围内
 
