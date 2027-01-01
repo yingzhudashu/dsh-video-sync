@@ -12,6 +12,7 @@
 | `lib/manifest.js` | 排除规则、本地/远端 manifest、SHA-256、差异比较、服务器 Python 脚本生成 |
 | `lib/auto-sync.js` | 可选自动同步：会话 idle / session flush 触发、定时兜底、并发与 running 保护 |
 | `lib/video-route.js` | 鉴权 `/api/video` 路由：Range/HEAD/206/416、分块读取、视频 MIME |
+| `lib/session-retention.js` | 服务器会话保留：扫描、保护规则、备份、通过 workspaceRegistry 删除 |
 | `client.js` | Client 文档预览渲染器：`<video controls>`、`/api/video` URL、本地化文案 |
 | `test/*.test.js` | Node 内置测试运行器的单元测试 |
 
@@ -77,6 +78,17 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 
 `/video-sync status` 会展示自动同步启用状态、目标 running/syncing、上次成功时间和上次错误。
 
+## 服务器会话保留
+
+- `sessionRetentionEnabled` 开启后，服务器插件在启动后延迟执行一次，并按 `sessionRetentionIntervalHours` 定时执行；
+- 扫描 `sessions/<workspace>/<session>/session.v4.jsonl.zstd`，通过 `workspaceRegistry.list()` 关联工作区；
+- 保护 live（`session.lock` 或 live agent）、pinned、archived、同步目标会话和最近 `sessionRetentionKeep` 个会话；
+- 只选择超过 `sessionRetentionDays` 且未被保护的会话；
+- 删除前把会话目录、投影缓存和 metadata 备份到 `sessionRetentionBackupDir/<timestamp>/`；备份失败则不删除；
+- 通过 `workspaceRegistry.deleteSession()` 删除会话持久化并移除工作区引用；随后清理投影缓存；
+- 会话备份按 `sessionRetentionBackupDays` 清理；
+- 服务器端命令 `prune-dry` / `prune`；策略与当前审计见 `docs/RETENTION.md`。
+
 ## 视频预览
 
 - Host 端 `applyVideoRoute` 在 `ctx.connection.fetch` 注册 `/api/video`，使用 `ctx.fs.resolve/stat/readByteRange` 分块读取；
@@ -116,6 +128,7 @@ DSH base profile 启用 HMR 时：
 - 插件版本一致、本地命令注册、服务器模式命令注册与进程内 attach；
 - live 会话拒绝覆盖（由手动集成测试覆盖）；
 - 自动同步：默认关闭、idle 触发、running 跳过、session flush 防抖、定时兜底、skipped 结果、dispose 清理。
+- 会话保留：保护 live/pinned/archived/target/最近 N 个；仅删除超过窗口的会话；备份后删除；投影缓存清理。
 - 视频路由：MIME、Range 解析、200/206/416、HEAD、缺失/非视频/相对路径；
 - Client 渲染器注册：扩展名、renderer 模式、slot 组件；
 - 路径映射：本地/服务器双向、Markdown/工具/交付路径、空格与锚点、整份会话 frame 改写。

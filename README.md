@@ -15,6 +15,7 @@ The main design goal is a **restart-free handoff**: installing or updating the p
 - **Optional automatic local-to-server sync**: after the target local session goes idle, and on a configurable timer as a fallback. Off by default; it never auto-pulls and skips while the local target is running.
 - **Relocatable file links**: when a session moves between the local and server workspaces, recorded workspace paths are rewritten in both directions (Markdown links/images, `present` deliverables, tool result paths and tool arguments). The session header `cwd` and the file links stay consistent.
 - **Built-in video preview** in the Sidebar for `.mp4`, `.m4v`, `.webm`, `.mov`, `.ogv` and `.ogg`, in both Desktop and Web, using an authenticated range-capable `/api/video` route.
+- **Server session retention** (opt-in, enabled in the server profile): keep recent sessions, never delete live/pinned/archived/target sessions, back up before deletion, and prune old backups. See [RETENTION.md](docs/RETENTION.md).
 - Small dependency footprint: Node.js built-ins only; server manifest uses Python 3.
 - Portable unit tests and a GitHub Actions workflow.
 
@@ -183,7 +184,7 @@ npm test
 npm run check
 ```
 
-The unit tests cover manifest hashing/diffing, empty-directory handling, session frame/path remapping, live-session refusal, auto-sync triggers/guards/timers, video range serving, Client renderer registration and plugin command registration. The GitHub Actions workflow runs the same tests on Node.js 24.
+The unit tests cover manifest hashing/diffing, empty-directory handling, session frame/path remapping, live-session refusal, auto-sync triggers/guards/timers, video range serving, Client renderer registration, session retention selection/backup/deletion and plugin command registration. The GitHub Actions workflow runs the same tests on Node.js 24.
 
 Manual integration tests against a real server are described in [docs/USAGE.md](docs/USAGE.md#测试).
 
@@ -191,6 +192,7 @@ Manual integration tests against a real server are described in [docs/USAGE.md](
 
 - [中文使用说明](docs/USAGE.md)
 - [实现细节](docs/DETAIL.md)
+- [服务器会话清理策略](docs/RETENTION.md)
 
 ## License
 

@@ -1,0 +1,93 @@
+# 服务器会话与磁盘清理策略
+
+## 当前审计（2027-01-01）
+
+- 服务器根磁盘：59 GB，总使用约 15 GB，可用约 42 GB（26%）。
+- DSH 状态目录 `/srv/deepseekharness-state`：约 9.7 MB。
+  - `sessions/`：约 3.0 MB，共 4 个会话。
+  - `attachments/`：空。
+  - `cache/`：约 6.6 MB（含 session-search SQLite）。
+  - `storages/`：约 72 KB。
+- 服务器工作区 `/var/lib/deepseekharness/视频制作`：约 492 MB（项目素材/交付文件，不是 DSH 会话日志）。
+- 其他较大占用（不属于 DSH 会话数据）：
+  - `/var/lib/uma-agent`：约 957 MB
+  - `/srv/backups`：约 875 MB（`uma-agent` 727 MB、`robotclaw` 148 MB）
+  - `/var/lib/snapd`：约 476 MB
+  - `/var/lib/apt`：约 328 MB
+  - `/var/log/journal`：约 321 MB
+  - `/var/lib/codex-assistant`：约 52 MB
+  - `/var/backups/cleanup-20270101`：约 38 MB
+
+结论：当前 DSH 会话数据很小（约 3 MB），清理会话不会立刻释放大量空间。真正占空间的是其他服务、备份、apt/snap 和 journal。会话保留策略用于防止未来增长；如要立即释放较多空间，应另行评估上述非 DSH 数据。
+
+## 会话保留规则
+
+从 v1.4.0 起，服务器端插件支持自动会话保留：
+
+- 默认保留最近 **30 天**的会话；
+- 同时始终保留最近 **20 个**会话（按会话文件 mtime）；
+- 永远不自动删除：
+  - 正在 live 的会话（存在 `session.lock` 或 live agent）；
+  - 已 pinned 的会话；
+  - 已 archived 的会话；
+  - 配置的同步目标会话（`sessionId`）；
+  - 最近 `sessionRetentionKeep` 个会话；
+- 只有同时满足“超过 30 天”且“不在上述保护集”的会话才进入清理候选；
+- 删除前先备份到 `/srv/deepseekharness-state/backups/session-retention/<timestamp>/<sessionId>/`，备份失败则跳过该会话；
+- 删除通过运行中的 DSH `workspaceRegistry.deleteSession(sessionId)` 完成，保证会话持久化、工作区引用和 live holder 释放由 DSH 自己处理；
+- 同时清理对应的投影缓存 `storages/session_projcache/sessions/<sessionId>.json`；
+- 会话备份默认保留 14 天，之后自动清理。
+
+## 自动执行
+
+服务器端插件激活后：
+
+- 启动延迟 60 秒执行一次；
+- 之后每 24 小时执行一次；
+- 不需要外部 cron，也不会重启 DSH；
+- 当前服务器 profile 已开启该策略。
+
+配置项：
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `sessionRetentionEnabled` | `false`（服务器 profile 显式开启） | 是否启用会话保留 |
+| `sessionRetentionDays` | `30` | 超过多少天视为“久远”；0 表示不按时间清理 |
+| `sessionRetentionKeep` | `20` | 始终保留最近多少个会话 |
+| `sessionRetentionIntervalHours` | `24` | 自动执行间隔；0 关闭定时器 |
+| `sessionRetentionBackup` | `true` | 删除前是否备份 |
+| `sessionRetentionBackupDays` | `14` | 会话备份保留天数 |
+| `sessionRetentionBackupDir` | `/srv/deepseekharness-state/backups/session-retention` | 备份目录 |
+| `sessionRetentionStartDelayMs` | `60000` | 启动后首次执行延迟 |
+
+## 手动命令（服务器端）
+
+```text
+/video-sync status
+/video-sync prune-dry
+/video-sync prune
+```
+
+- `prune-dry`：只列出符合清理条件的会话，不删除、不备份；
+- `prune`：立即执行一次清理（仍遵守 live/pinned/archived/目标/最近 N 个保护）；
+- `status`：显示 retention 是否启用、保留天数/数量与执行间隔。
+
+## 当前结果
+
+- 当前 4 个会话的最新修改时间均在 2026-12-31 至 2027-01-01，全部在 30 天窗口内；
+- 因此本次审计**没有符合条件的旧会话，未删除任何会话**；
+- 已建立自动策略，后续超过 30 天且未被保护/固定/归档的会话会按上述规则清理。
+
+## 不在自动清理范围内
+
+- `projects/` 下的项目素材、视频、审阅记录：属于用户工作数据，不随会话清理删除；
+- `tmp/` 下当前审阅/事务产物：属于工作区文件，需要单独制定保留策略；
+- `/var/backups`、`/srv/backups`、journal、apt/snap 等非 DSH 数据：未纳入本策略；
+- 搜索索引缓存：DSH 的 session-search 会对不存在的会话做 absent 清理；本策略不直接删除 SQLite 文件。
+
+如需进一步释放磁盘，建议按“先审计、后备份、再删除”的顺序单独处理：
+
+1. 旧 `/var/backups` / `/srv/backups`（保留最近 N 份）；
+2. `journalctl --vacuum-time=14d`；
+3. `apt-get clean` / 旧 snap 版本；
+4. 服务器工作区中不再需要的旧 `tmp/` 审阅产物（需项目负责人确认）。

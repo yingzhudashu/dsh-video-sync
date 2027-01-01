@@ -8,6 +8,7 @@ import { VERSION, TAR, configOf } from './lib/config.js';
 import { localSessionFile, remoteSessionFile, remapSession, pathMappingsFor } from './lib/session.js';
 import { installAutoSync } from './lib/auto-sync.js';
 import { applyVideoRoute } from './lib/video-route.js';
+import { installSessionRetention, runSessionRetention, formatRetentionReport } from './lib/session-retention.js';
 import {
   selectedLocalPaths,
   buildLocalManifest,
@@ -419,6 +420,7 @@ function attachWithRetry(registry, workspaceId, sessionId) {
 function applyServer(ctx, cfg) {
   const registry = ctx.get?.('workspaceRegistry');
   if (!registry) throw new Error('workspaceRegistry service is unavailable on this server profile');
+  installSessionRetention(ctx, cfg, registry, log);
   const triggerPath = path.posix.join(cfg.serverRoot, '.dsh-sync', 'attach.json');
   const ackPath = path.posix.join(cfg.serverRoot, '.dsh-sync', 'attach-result.json');
   try { fs.mkdirSync(path.dirname(triggerPath), { recursive: true }); } catch {}
@@ -458,7 +460,7 @@ function applyServer(ctx, cfg) {
   ctx.effect(() => ctx.commands.register({
     name: 'video-sync',
     description: 'Inspect or refresh the imported VideoGenerator session on this server',
-    input: { hint: '[status|refresh]' },
+    input: { hint: '[status|refresh|prune|prune-dry]' },
     handler: async (invocation) => {
       const action = invocation.rawInput.trim().toLowerCase() || 'status';
       try {
@@ -468,9 +470,21 @@ function applyServer(ctx, cfg) {
         }
         if (action === 'status') {
           const ws = registry.get(cfg.serverWorkspaceId);
-          return { kind: 'success', text: `plugin: @local/video-generator-sync ${VERSION}\nworkspace: ${ws?.title || cfg.serverWorkspaceId}\nsession: ${cfg.sessionId}\nattached: ${ws?.sessionIds?.includes(cfg.sessionId) ? 'yes' : 'no'}\nserver root: ${cfg.serverRoot}` };
+          const retention = cfg.sessionRetentionEnabled
+            ? `enabled (keep ${cfg.sessionRetentionDays} days / newest ${cfg.sessionRetentionKeep}, interval ${cfg.sessionRetentionIntervalHours}h)`
+            : 'disabled';
+          return { kind: 'success', text: `plugin: @local/video-generator-sync ${VERSION}\nworkspace: ${ws?.title || cfg.serverWorkspaceId}\nsession: ${cfg.sessionId}\nattached: ${ws?.sessionIds?.includes(cfg.sessionId) ? 'yes' : 'no'}\nserver root: ${cfg.serverRoot}\nsession retention: ${retention}` };
         }
-        return { kind: 'error', text: 'Usage: /video-sync [status|refresh]' };
+        if (action === 'prune' || action === 'prune-dry') {
+          const report = await runSessionRetention({
+            registry,
+            agents: ctx.get?.('agents'),
+            cfg,
+            dryRun: action === 'prune-dry',
+          });
+          return { kind: 'success', text: formatRetentionReport(report) };
+        }
+        return { kind: 'error', text: 'Usage: /video-sync [status|refresh|prune|prune-dry]' };
       } catch (error) {
         return { kind: 'error', text: `video-sync failed: ${String(error?.message || error)}` };
       }

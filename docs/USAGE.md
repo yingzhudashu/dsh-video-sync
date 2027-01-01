@@ -115,6 +115,11 @@ C:\Users\<you>\Documents\dsh-video-sync
 | `autoSyncDebounceMs` | 回合结束/日志 flush 后的防抖毫秒数，默认 2000 |
 | `autoSyncMinIntervalMs` | 两次自动尝试的最小间隔，默认 30000 |
 | `autoSyncIntervalMinutes` | 定时兜底间隔（分钟），默认 15；0 关闭定时器 |
+| `sessionRetentionEnabled` | 是否启用服务器会话保留；默认 false，服务器 profile 已开启 |
+| `sessionRetentionDays` | 会话保留天数，默认 30；0 不按时间清理 |
+| `sessionRetentionKeep` | 始终保留最近多少个会话，默认 20 |
+| `sessionRetentionIntervalHours` | 自动清理间隔（小时），默认 24；0 关闭定时器 |
+| `sessionRetentionBackupDays` | 会话备份保留天数，默认 14 |
 
 ## 命令
 
@@ -164,6 +169,19 @@ C:\Users\<you>\Documents\dsh-video-sync
 - 单写者原则仍然有效：自动同步开启时，不要在服务器端同时编辑同一会话。
 
 `/video-sync status` 会显示 `auto sync: enabled/disabled`、目标是否 running/syncing、上次成功时间和上次错误。
+
+## 服务器会话清理
+
+服务器端支持按保留窗口自动清理久远会话，详细规则、当前磁盘审计和备份策略见 [RETENTION.md](RETENTION.md)。
+
+服务器端命令：
+
+```text
+/video-sync prune-dry
+/video-sync prune
+```
+
+默认保留最近 30 天和最近 20 个会话；live、pinned、archived、同步目标会话永不自动删除；删除前会备份到 `/srv/deepseekharness-state/backups/session-retention`。当前审计中 DSH 会话数据约 3 MB（4 个会话，均不到 1 天），没有符合条件的旧会话，因此未删除任何会话。
 
 ## 文件链接修复
 
