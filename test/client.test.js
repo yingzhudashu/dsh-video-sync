@@ -52,3 +52,43 @@ test('client module registers a video document renderer', () => {
   assert.ok(dictionaries[0].value.en.title);
   assert.ok(dictionaries[0].value.zh.title);
 });
+
+test('VideoBody reads useResource as a hook with the file address', () => {
+  let loaded;
+  const code = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8');
+  vm.runInNewContext(code, {
+    window: { __ModuleLoader__: { load(module) { loaded = module; } } },
+    document: { baseURI: 'http://localhost/' },
+    URL,
+  });
+  const React = {
+    createElement(...args) { return args; },
+    useMemo(fn) { return fn(); },
+    useState(value) { return [value, () => {}]; },
+    useEffect() {},
+  };
+  const plugin = loaded.factory(() => React);
+  const components = [];
+  plugin.apply({
+    effect(fn) { return fn(); },
+    locale: { bind() { return (key) => key; }, register() { return () => {}; } },
+    documentPreviews: { register() { return () => {}; } },
+    slots: {
+      inject(_name, fn) { return fn(); },
+      register(_definition, component) { components.push(component); return () => {}; },
+    },
+  });
+  const address = 'dsh-resource://file/session/s/D:/AIhub/VideoGenerator/projects/x/a.mp4';
+  const tree = components[0]({
+    content: { kind: 'renderer', revision: 1, loaded() {}, failed() {}, reload() {} },
+    resourceAddress: address,
+    useResource(value) {
+      assert.equal(value, address);
+      return { value: { absolutePath: 'D:/AIhub/VideoGenerator/projects/x/a.mp4', version: 'v1' } };
+    },
+    t: (key) => key,
+  });
+  const video = tree.find((item) => Array.isArray(item) && item[0] === 'video');
+  assert.ok(video);
+  assert.match(video[1].src, /\/api\/video\?path=/);
+});

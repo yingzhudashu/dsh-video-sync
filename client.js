@@ -44,7 +44,7 @@ window.__ModuleLoader__.load({
 
     function VideoBody(props) {
       const { content, resourceAddress, useResource, t } = props;
-      const resource = useResource ? useResource('file')(resourceAddress) : undefined;
+      const resource = useResource ? useResource(resourceAddress) : undefined;
       const parsed = React.useMemo(() => parseFileAddress(resourceAddress), [resourceAddress]);
       const path = resource?.value?.absolutePath || parsed?.path;
       const version = resource?.value?.version;
