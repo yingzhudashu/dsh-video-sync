@@ -95,7 +95,7 @@ function config(overrides = {}) {
   };
 }
 
-test('auto sync runs after the target session becomes idle', async () => {
+test('auto sync runs while the target session is running and after it becomes idle', async () => {
   const { ctx, handlers, disposers } = makeCtx();
   const clock = makeTimers();
   let calls = 0;
@@ -109,16 +109,16 @@ test('auto sync runs after the target session becomes idle', async () => {
   status({ agent: { id: 'session-test' }, status: 'running' });
   clock.advance(20);
   await flush();
-  assert.equal(calls, 0);
+  assert.equal(calls, 1);
   status({ agent: { id: 'session-test' }, status: 'idle' });
   clock.advance(10);
   await flush();
-  assert.equal(calls, 1);
+  assert.equal(calls, 2);
   assert.ok(auto.getState().lastSuccessAt);
   for (const dispose of disposers.reverse()) dispose();
 });
 
-test('auto sync is skipped while the target is running and runs after idle', async () => {
+test('session flush triggers sync while the target is running', async () => {
   const { ctx, handlers } = makeCtx();
   const clock = makeTimers();
   let calls = 0;
@@ -127,9 +127,31 @@ test('auto sync is skipped while the target is running and runs after idle', asy
   const flushEvent = [...handlers.get('session-persistence/flush')][0];
   status({ agent: { id: 'session-test' }, status: 'running' });
   flushEvent(['other']);
-  clock.advance(50);
+  clock.advance(5);
   await flush();
   assert.equal(calls, 0);
+  flushEvent(['session-test']);
+  clock.advance(10);
+  await flush();
+  assert.equal(calls, 1);
+  flushEvent(['session-test']);
+  clock.advance(10);
+  await flush();
+  assert.equal(calls, 2);
+  status({ agent: { id: 'session-test' }, status: 'idle' });
+  clock.advance(10);
+  await flush();
+  assert.equal(calls, 3);
+});
+
+test('autoSyncWhileRunning false restores pause-until-idle behavior', async () => {
+  const { ctx, handlers } = makeCtx();
+  const clock = makeTimers();
+  let calls = 0;
+  installAutoSync(ctx, config({ autoSyncWhileRunning: false }), async () => { calls++; return { kind: 'success' }; }, () => {}, { timers: clock.timers, now: clock.now });
+  const status = [...handlers.get('agent/status')][0];
+  const flushEvent = [...handlers.get('session-persistence/flush')][0];
+  status({ agent: { id: 'session-test' }, status: 'running' });
   flushEvent(['session-test']);
   clock.advance(50);
   await flush();
@@ -171,6 +193,46 @@ test('the interval is a fallback for workspace-only changes', async () => {
   await flush();
   assert.equal(calls, 1);
   clock.advance(60);
+  await flush();
+  assert.equal(calls, 2);
+});
+
+test('startup catch-up sync runs after the configured delay', async () => {
+  const { ctx } = makeCtx();
+  const clock = makeTimers();
+  let calls = 0;
+  installAutoSync(ctx, config({ autoSyncStartDelayMs: 25 }), async () => { calls++; return { kind: 'success' }; }, () => {}, { timers: clock.timers, now: clock.now });
+  clock.advance(24);
+  await flush();
+  assert.equal(calls, 0);
+  clock.advance(1);
+  await flush();
+  assert.equal(calls, 1);
+});
+
+test('a trigger arriving during an in-flight sync schedules one follow-up', async () => {
+  const { ctx, handlers } = makeCtx();
+  const clock = makeTimers();
+  let calls = 0;
+  let release;
+  installAutoSync(ctx, config({ autoSyncDebounceMs: 10 }), async () => {
+    calls++;
+    if (calls === 1) await new Promise((resolve) => { release = resolve; });
+    return { kind: 'success' };
+  }, () => {}, { timers: clock.timers, now: clock.now });
+  const flushEvent = [...handlers.get('session-persistence/flush')][0];
+  flushEvent(['session-test']);
+  clock.advance(10);
+  await flush();
+  assert.equal(calls, 1);
+  flushEvent(['session-test']);
+  clock.advance(10);
+  await flush();
+  assert.equal(calls, 1);
+  release();
+  await flush();
+  await flush();
+  clock.advance(10);
   await flush();
   assert.equal(calls, 2);
 });

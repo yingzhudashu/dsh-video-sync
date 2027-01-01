@@ -1,6 +1,6 @@
 {
   "name": "@local/video-generator-sync",
-  "version": "1.5.2",
+  "version": "1.6.0",
   "private": true,
   "type": "module",
   "description": "Synchronize the VideoGenerator workspace and its DSH session, and hand off tasks, results and artifacts between the local desktop and the server without restarting the DSH process.",
@@ -23,7 +23,7 @@
   ],
   "scripts": {
     "test": "node --test",
-    "check": "node --check index.js && node --check client.js && node --check lib/config.js && node --check lib/session.js && node --check lib/manifest.js && node --check lib/auto-sync.js && node --check lib/video-route.js && node --check lib/session-retention.js && node --check lib/handoff.js && node --check lib/handoff-executor.js && node --check lib/handoff-poller.js && node --check lib/session-cleanup.js"
+    "check": "node --check index.js && node --check client.js && node --check lib/config.js && node --check lib/session.js && node --check lib/manifest.js && node --check lib/auto-sync.js && node --check lib/video-route.js && node --check lib/session-retention.js && node --check lib/handoff.js && node --check lib/handoff-executor.js && node --check lib/handoff-poller.js && node --check lib/session-cleanup.js && node --check lib/live-session.js"
   },
   "exports": {
     ".": "./index.js",

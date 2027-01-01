@@ -12,7 +12,7 @@ The main design goal is a **restart-free handoff**: installing or updating the p
 - **Server-side hot attach**: the server plugin calls `workspaceRegistry.get(workspaceId).attachSession(sessionId)` in-process. No server DSH restart is needed.
 - **Safe handoff**: `from-server` refuses to overwrite a target session that is live in the local DSH process.
 - **HMR-friendly**: plugin install/update is a profile recomposition. With the base profile's HMR enabled, no DSH process restart is needed.
-- **Optional automatic local-to-server sync**: after the target local session goes idle, and on a configurable timer as a fallback. Off by default; it never auto-pulls and skips while the local target is running.
+- **Optional automatic local-to-server sync (v1.6.0):** runs while the target local session is running as well as after it goes idle, including a startup catch-up and a configurable timer fallback. Files and completed-turn session snapshots are synced; it never auto-pulls. An idle live server session is released and replaced with the new snapshot; a running server session only defers the snapshot while files still sync.
 - **Relocatable file links**: when a session moves between the local and server workspaces, recorded workspace paths are rewritten in both directions (Markdown links/images, `present` deliverables, tool result paths and tool arguments). The session header `cwd` and the file links stay consistent.
 - **Built-in video preview** in the Sidebar for `.mp4`, `.m4v`, `.webm`, `.mov`, `.ogv` and `.ogg`, in both Desktop and Web, using an authenticated range-capable `/api/video` route.
 - **Server session retention** (opt-in, enabled in the server profile): keep recent sessions, never delete live/pinned/archived/target sessions, back up before deletion, and prune old backups. See [RETENTION.md](docs/RETENTION.md).
@@ -90,7 +90,7 @@ Task handoff:
 /handoff prune-signals
 ```
 
-- `to-server` — computes local and server manifests, uploads only changed files/directories, remaps the session header to the server workspace, uploads the session, and asks the server plugin to attach it. It does **not** restart the server DSH.
+- `to-server` — computes local and server manifests, uploads only changed files/directories, remaps the session header to the server workspace, uploads the session, and asks the server plugin to replace and attach it. It does **not** restart the server DSH. A live but idle server session is released and replaced in-process; a running server session defers the session snapshot while files still sync.
 - `from-server` — pulls changed files/directories and the session back to the local workspace. It is a handoff operation: the target session must not be live in the local DSH.
 - `status` — reports local/remote workspace sizes, session presence and trigger state.
 
@@ -100,15 +100,24 @@ Set `autoSync: true` in the plugin config to enable local-to-server automatic sy
 
 Triggers:
 
-- `agent/status`: when the configured local session transitions from `running` to `idle`, a sync is scheduled after `autoSyncDebounceMs` (default 2 s).
-- `session-persistence/flush`: a durable local session log change marks the target dirty and schedules a debounced sync when idle.
-- Timer: every `autoSyncIntervalMinutes` (default 15 minutes), a sync runs as a fallback for workspace-only changes.
+- `agent/status`: the configured local session schedules a sync after `autoSyncDebounceMs` (default 2 s) on `running` and again on `idle`.
+- `session-persistence/flush`: a durable local session log change marks the target dirty and schedules a debounced sync even while the session is running.
+- Startup: a catch-up sync runs after `autoSyncStartDelayMs` (default 5 s) so a plugin reload or DSH start catches up immediately.
+- Timer: every `autoSyncIntervalMinutes` (default 15 minutes), a sync runs as a fallback for workspace-only changes, including while the target is running.
+
+Live snapshot behavior:
+
+- before reading a live local session, the plugin asks `sessionPersistence.flush()` for a durability barrier;
+- a concurrent append can leave the final zstd frame incomplete; only that trailing frame is dropped so every completed turn still syncs;
+- the server plugin releases an idle live agent through its Cordis lifecycle effect, replaces the session file, and reattaches it;
+- a running server session is never interrupted: files sync, the session snapshot is deferred, and a retry is scheduled after `autoSyncDeferredRetryMs` (default 60 s).
 
 Guards:
 
-- skipped while the target local agent is `running`;
+- `autoSyncWhileRunning: false` restores the old pause-while-running behavior; the default is `true`;
 - one sync operation at a time (manual commands share the same gate);
 - minimum spacing `autoSyncMinIntervalMs` (default 30 s);
+- a trigger that arrives during an in-flight sync schedules one follow-up;
 - only local → server; `from-server` remains manual;
 - auto sync only runs while the local DSH process is running.
 
@@ -116,9 +125,13 @@ Guards:
 - id: video-generator-sync
   config:
     autoSync: true
+    autoSyncWhileRunning: true
+    autoSyncStartDelayMs: 5000
     autoSyncDebounceMs: 2000
     autoSyncMinIntervalMs: 30000
     autoSyncIntervalMinutes: 15
+    autoSyncDeferredRetryMs: 60000
+    replaceLiveServerSession: true
 ```
 
 `/video-sync status` shows whether auto sync is enabled, whether the target is running/syncing, the last success time, and the last error.
@@ -207,9 +220,14 @@ Defaults live in [lib/config.js](lib/config.js) and can be overridden through th
     serverWorkspaceId: ...
     incremental: true
     autoSync: true
+    autoSyncWhileRunning: true
+    autoSyncStartDelayMs: 5000
     autoSyncDebounceMs: 2000
     autoSyncMinIntervalMs: 30000
     autoSyncIntervalMinutes: 15
+    autoSyncDeferredRetryMs: 60000
+    replaceLiveServerSession: true
+    logToFile: false
     handoffEnabled: true
     handoffAutoExecute: true
     handoffTaskPermissionPreset: danger-full-access
@@ -240,7 +258,7 @@ npm test
 npm run check
 ```
 
-The unit tests cover manifest hashing/diffing, empty-directory handling, session frame/path remapping, live-session refusal, auto-sync triggers/guards/timers, video range serving, Client renderer registration, session retention selection/backup/deletion, handoff approval/lease/signal/executor/poller behavior, handoff retention, guarded manual session cleanup and plugin command registration. The GitHub Actions workflow runs the same tests on Node.js 24.
+The 92 unit tests cover manifest hashing/diffing, empty-directory handling, non-ASCII incremental archives, session frame/path remapping and incomplete-tail snapshots, idle live-session release, auto-sync triggers/guards/timers/startup/follow-up, video range serving, Client renderer registration, session retention selection/backup/deletion, handoff approval/lease/signal/executor/poller behavior, handoff retention, guarded manual session cleanup and plugin command registration. The GitHub Actions workflow runs the same tests on Node.js 24.
 
 Manual integration tests against a real server are described in [docs/USAGE.md](docs/USAGE.md#测试).
 

@@ -2,11 +2,11 @@
 
 ## 结论
 
-本轮对 `@local/video-generator-sync` v1.5.0 做了单元测试、静态检查、服务器/本地真实运行环境检查和双向任务流转端到端验收。**所有验收项通过，未发现阻塞性缺陷。**
+本轮对 `@local/video-generator-sync` v1.5.0 做了单元测试、静态检查、服务器/本地真实运行环境检查和双向任务流转端到端验收；v1.5.1/v1.5.2 补充了测试会话清理、冷启动修复与延迟去重；v1.6.0 补充了运行中自动同步、空闲 live 服务器会话替换与 Unicode 增量归档修复。**所有验收项通过，未发现阻塞性缺陷。**
 
-- 单元测试：**81 项通过**（`npm test`）。
+- 单元测试：**92 项通过**（`npm test`）。
 - 语法检查：`npm run check` 通过。
-- 服务器插件：`1.5.0`，`deepseekharness.service` active，MainPID `3364686`，`NRestarts=0`。
+- 服务器插件：`1.6.0`，`deepseekharness.service` active，MainPID `3468564`，`NRestarts=0`。
 - 本地插件：`include:video-generator-sync` enabled / active。
 - 任务流转：本地→服务器、服务器→本地、附件、产物、审批自动放行、重载接管、取消、重发信号均已实测。
 - 主同步会话与任务会话保持独立；任务会话不覆盖主会话。
@@ -23,7 +23,7 @@
 
 | 编号 | 验收项 | 用例 / 证据 | 结果 |
 |---|---|---|---|
-| A1 | 单元测试 | 81 项 `node --test` 全部通过 | 通过 |
+| A1 | 单元测试 | 92 项 `node --test` 全部通过 | 通过 |
 | A2 | 静态检查 | `npm run check` 通过 | 通过 |
 | B1 | 本地→服务器自动执行 | `task-smoke-20270101-001`，服务器会话 `session-59330f81-9c91-4305-a631-5454421de4d8`，状态 `done`，产物 `handoff-smoke/task-smoke-20270101-001.txt` | 通过 |
 | B2 | 本地 `/handoff send` | `task-send-smoke-001`，真实 SSH 推送，服务器会话 `session-26514fdc-ab93-41ed-ae51-2d7ffbdb59b4`，状态 `done` | 通过 |
@@ -90,7 +90,7 @@
 - **systemd PrivateTmp**：服务器 DSH 使用私有 `/tmp`，写入 `/tmp` 的产物在宿主机 `/tmp` 不可见；跨端交付的产物应放在项目工作区或 `resultDir` 下。
 - **模型行为**：验收使用确定性小任务；真实生产任务仍受模型、外部 API 和素材状态影响，结果会以 `done` / `needs_review` / `failed` 如实记录。
 - **测试痕迹与清理**：验收产生了 8 个服务器任务会话、3 个本地任务会话以及 `handoff-smoke*` 小产物。v1.5.1 清理后，服务器 11 个测试会话已全部删除，仅保留主目标 `session-fcd0e2db-...`；服务器“测试”工作区为空，“视频制作”只保留主目标，DSH 状态约 10 MB。本地 3 个测试任务会话已归档并写入 `.dsh-sync/delete-session` 请求，将在下次本地 DSH 启动时自动删除；本地主目标和其他工作区会话不受影响。测试任务记录、信号/ack 和 `handoff-smoke*` 产物已清理。
-- **主目标会话**：本地主目标 `session-fcd0e2db-bb3e-4092-bc79-f0600ad5c3a3` 在验收期间处于 running（最后事件为 `step/start`），auto-sync 按设计跳过；任务流转没有写入该会话。服务器主目标会话保持独立。
+- **主目标会话**：v1.5.0 验收期间本地主目标 `session-fcd0e2db-bb3e-4092-bc79-f0600ad5c3a3` 处于 running；当时 auto-sync 会跳过。v1.6.0 已改为运行中继续同步文件与已完成轮次，不再因 running 阻塞进度。
 
 ## v1.5.1/v1.5.2 补充验收：测试会话清理、冷启动与延迟去重
 
@@ -109,6 +109,36 @@
 - v1.5.2 增加同进程延迟去重：已归档的 live 会话请求不会被每 3 秒重复归档/写 ack，避免日志和磁盘无谓写入。
 - 新增 6 项会话清理单元测试，总计 81 项。
 
+## v1.6.0 补充验收：运行中同步、live 服务器会话替换与 Unicode 增量归档
+
+### 问题定位
+
+1. 自动同步在本地目标会话 running 时暂停所有触发（包括 15 分钟兜底），导致长时间运行的会话期间没有任何同步。
+2. 服务器主目标会话被已打开的页面保持为 live；旧逻辑检查到 `session.lock` 就直接拒绝整个 `to-server`。
+3. Windows `tar.exe` 无法从 UTF-8 `--files-from` 列表读取中文/含空格文件名，增量归档在“与时间赛跑”产生这类文件后直接失败。
+
+### 修复内容
+
+- 自动同步默认在 running 时继续：`agent/status` 的 running/idle、`session-persistence/flush`、启动补同步和定时兜底都可触发；`autoSyncWhileRunning: false` 可恢复旧行为。
+- 同步进行中到达的触发合并为一次 follow-up；被服务器延后的会话快照按 `autoSyncDeferredRetryMs` 重试。
+- 本地快照先等待 `sessionPersistence.flush()`；若并发追加造成尾部 zstd frame 不完整，只丢弃该尾部 frame，保留之前所有已完成轮次。
+- 服务器端 `replaceSession` 流程：目标 live 且 idle 时，通过 `ctx.registry` 扫描所有 Cordis fiber，找到 `agentLoop.lifecycle(<sessionId>)` effect 并释放旧 agent，再替换会话文件并重新挂载；目标 running 时不打断，只同步文件并返回 `deferred: true`。
+- 增量归档对非 ASCII/含空格路径直接传参，ASCII 路径走列表文件；非 ASCII 路径过多时回退全量 tar。
+- 新增 `logToFile` 可选诊断日志（本地 profile 已开启，写入 `<localRoot>/.dsh-sync/plugin.log`）。
+
+### 真实验收结果（2027-01-01 17:50–17:53）
+
+- 本地插件重载到 `1.6.0` 后，启动补同步自动运行；服务器 ack 连续成功：
+  - `09:50:56Z` `ok: true, replaced: true`；
+  - `09:51:22Z` `ok: true, replaced: true`；
+  - `09:53:00Z` `ok: true, replaced: true`。
+- 服务器主目标会话文件从 3,036,777 字节（11:57）更新到 6,976,474 字节（17:53）；快照包含最新 `turn/step` 事件（抽查 frame 为 `step/start`、`assistant/message`、`job/registered`，seq 5898）。
+- 本地与服务器 manifest 复核：**剩余差异 0 个文件**；“与时间赛跑”的 `projects/time-race-across-stories` 与 `tmp/time-race-review-20270101` 均已追平，服务器项目文件最新时间从 11:29 推进到 16:53。
+- 本地插件日志连续记录 `auto sync complete session-flush` / `cooldown`，运行中每约 30 秒同步一次；无新的失败记录。
+- 服务器服务 `active`，MainPID `3468564`，`NRestarts=0`；未因 v1.6.0 重启服务器 DSH。
+- 清理了本地诊断/失败重试遗留的临时归档约 9.85 GB。
+- 单元测试 92 项通过；`npm run check` 通过。
+
 ## 最终判定
 
-**通过。** v1.5.0 的任务流转、审批自动放行、附件/产物回传、重载接管、取消、重发幂等和保留策略均通过验收；v1.5.1 的测试会话清理和服务器冷启动修复通过验收；81 项单元测试与真实端到端测试通过。已记录的边界条件均有明确处理和操作方式，不构成阻塞问题。
+**通过。** v1.5.0 的任务流转、审批自动放行、附件/产物回传、重载接管、取消、重发幂等和保留策略均通过验收；v1.5.1/v1.5.2 的测试会话清理、冷启动修复与延迟去重通过验收；v1.6.0 的运行中同步、空闲 live 服务器会话替换与 Unicode 增量归档通过真实验收；92 项单元测试与真实端到端测试通过。已记录的边界条件均有明确处理和操作方式，不构成阻塞问题。

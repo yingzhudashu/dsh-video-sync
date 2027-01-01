@@ -12,6 +12,7 @@ import { installSessionRetention, runSessionRetention, formatRetentionReport } f
 import { installHandoffExecutor } from './lib/handoff-executor.js';
 import { installHandoffPoller } from './lib/handoff-poller.js';
 import { installSessionCleanup } from './lib/session-cleanup.js';
+import { disposeIdleAgent } from './lib/live-session.js';
 import {
   SPOOLS,
   attachmentsRelDir,
@@ -54,8 +55,17 @@ export const inject = ['commands', 'connection', 'fs'];
 export { VERSION };
 export { buildLocalArchive };
 
+let logFile = null;
+
 function log(...args) {
   console.log('[video-generator-sync]', ...args);
+  if (!logFile) return;
+  try {
+    if (fs.existsSync(logFile) && fs.statSync(logFile).size > 1024 * 1024) {
+      fs.renameSync(logFile, `${logFile}.1`);
+    }
+    fs.appendFileSync(logFile, `[${new Date().toISOString()}] ${args.map((arg) => typeof arg === 'string' ? arg : JSON.stringify(arg)).join(' ')}\n`);
+  } catch {}
 }
 
 function run(command, args, options = {}) {
@@ -167,6 +177,16 @@ async function streamRemoteTar(cfg, files = null) {
   if (tarCode !== 0) throw new Error(`local tar exited ${tarCode}`);
 }
 
+function isAsciiListSafe(rel) {
+  return /^[\x20-\x7e]+$/.test(rel) && !rel.includes('\n') && !rel.includes('\r');
+}
+
+function needsDirectTarArgs(files) {
+  const direct = files.filter((rel) => !isAsciiListSafe(rel));
+  const chars = direct.reduce((total, rel) => total + rel.length + 1, 0);
+  return { count: direct.length, chars, fallback: direct.length > 200 || chars > 12000 };
+}
+
 function buildLocalArchive(cfg, archive, files = null) {
   if (files && !files.length) return;
   const args = ['-czf', archive, '-C', cfg.localRoot];
@@ -174,9 +194,17 @@ function buildLocalArchive(cfg, archive, files = null) {
   let listFile = null;
   try {
     if (files) {
-      listFile = path.join(os.tmpdir(), `dsh-vg-files-${crypto.randomUUID()}.txt`);
-      fs.writeFileSync(listFile, `${files.join('\n')}\n`, 'utf8');
-      args.push(`--files-from=${listFile}`);
+      // Windows bsdtar cannot resolve non-ASCII names from a UTF-8
+      // --files-from list. Pass those names directly (the Windows command
+      // line is Unicode); ASCII names stay in the list to avoid limits.
+      const listed = files.filter(isAsciiListSafe);
+      const direct = files.filter((rel) => !isAsciiListSafe(rel));
+      if (listed.length) {
+        listFile = path.join(os.tmpdir(), `dsh-vg-files-${crypto.randomUUID()}.txt`);
+        fs.writeFileSync(listFile, `${listed.join('\n')}\n`, 'utf8');
+        args.push(`--files-from=${listFile}`);
+      }
+      args.push(...direct);
     } else {
       args.push(...selectedLocalPaths(cfg));
     }
@@ -236,18 +264,24 @@ async function waitForAck(server, ackPath, nonce, timeoutMs = 20000) {
 async function syncToServer(ctx, cfg) {
   if (!fs.existsSync(cfg.localRoot)) throw new Error(`local root missing: ${cfg.localRoot}`);
   const sessionSource = localSessionFile(cfg);
-  if (cfg.refuseLiveServerSession) {
-    const lockPath = path.posix.join(path.posix.dirname(remoteSessionFile(cfg)), 'session.lock');
-    const state = ssh(cfg.server, `sudo -n test -e ${shellQuote(lockPath)} && echo live || echo cold`).trim();
-    if (state === 'live') {
-      throw new Error('server session is live in server DSH; close the server session and reload/restart server DSH once before syncing, or the page will keep the old in-memory history');
+  const localAgent = ctx.get?.('agents')?.get?.(cfg.sessionId);
+  const localLive = Boolean(localAgent);
+  if (localLive) {
+    try {
+      const persistence = ctx.get?.('sessionPersistence');
+      if (persistence?.flush) await persistence.flush();
+    } catch (error) {
+      log('session flush before live snapshot failed', String(error?.message || error));
     }
   }
   const stamp = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  const nonce = crypto.randomUUID();
   const archive = path.join(os.tmpdir(), `dsh-vg-sync-${stamp}.tar.gz`);
   const remapped = path.join(os.tmpdir(), `dsh-vg-session-${stamp}.zstd`);
   const remoteArchive = `/tmp/dsh-vg-sync-${stamp}.tar.gz`;
   const remoteSession = `/tmp/dsh-vg-session-${stamp}.zstd`;
+  const syncDir = path.posix.join(cfg.serverRoot, '.dsh-sync');
+  const stagedSession = path.posix.join(syncDir, `session-${nonce}.zstd`);
   const triggerPath = path.posix.join(cfg.serverRoot, '.dsh-sync', 'attach.json');
   const ackPath = path.posix.join(cfg.serverRoot, '.dsh-sync', 'attach-result.json');
   let manifestPaths = null;
@@ -266,6 +300,16 @@ async function syncToServer(ctx, cfg) {
         manifestPaths = null;
         localManifest = null;
         changed = null;
+      }
+    }
+    if (changed !== null) {
+      const changedFiles = changed.filter((rel) => localManifest[rel].type === 'file');
+      const directInfo = needsDirectTarArgs(changedFiles);
+      if (directInfo.fallback) {
+        log('incremental archive needs too many direct Unicode paths; falling back to full upload', String(directInfo.count), String(directInfo.chars));
+        changed = null;
+        manifestPaths = null;
+        localManifest = null;
       }
     }
     if (changed === null) {
@@ -287,29 +331,37 @@ async function syncToServer(ctx, cfg) {
       const mismatch = diffLocal(localManifest, verified);
       if (mismatch.length) throw new Error(mismatchMessage('server verification failed', mismatch));
     }
-    remapSession(sessionSource, remapped, cfg.serverCwd, {
+    const snapshot = remapSession(sessionSource, remapped, cfg.serverCwd, {
       expectedId: cfg.sessionId,
       pathMappings: pathMappingsFor(cfg, 'to-server'),
+      allowTruncatedTail: localLive,
     });
+    if (snapshot.droppedTailBytes > 0) {
+      log('live session snapshot dropped incomplete tail', String(snapshot.droppedTailBytes), 'bytes');
+    }
     scp(cfg.server, remapped, remoteSession);
-    const sessionDir = path.posix.dirname(remoteSessionFile(cfg));
-    ssh(cfg.server, `sudo -n install -d -o deepseekharness -g deepseekharness -m 700 ${shellQuote(sessionDir)} && sudo -n install -o deepseekharness -g deepseekharness -m 600 ${shellQuote(remoteSession)} ${shellQuote(remoteSessionFile(cfg))}`);
-    ssh(cfg.server, `sudo -n install -d -o deepseekharness -g deepseekharness -m 700 ${shellQuote(path.posix.dirname(triggerPath))}`);
-    const nonce = crypto.randomUUID();
-    const payload = JSON.stringify({ sessionId: cfg.sessionId, workspaceId: cfg.serverWorkspaceId, nonce, source: 'local', time: new Date().toISOString() });
+    ssh(cfg.server, `sudo -n install -d -o deepseekharness -g deepseekharness -m 700 ${shellQuote(syncDir)} && sudo -n install -o deepseekharness -g deepseekharness -m 600 ${shellQuote(remoteSession)} ${shellQuote(stagedSession)}`);
+    const payload = JSON.stringify({ sessionId: cfg.sessionId, workspaceId: cfg.serverWorkspaceId, nonce, source: 'local', time: new Date().toISOString(), replaceSession: true });
     execFileSync('ssh', [cfg.server, `sudo -n tee ${shellQuote(`${triggerPath}.tmp`)} >/dev/null && sudo -n mv -f ${shellQuote(`${triggerPath}.tmp`)} ${shellQuote(triggerPath)}`], { input: payload, encoding: 'utf8' });
     const ack = await waitForAck(cfg.server, ackPath, nonce);
     if (!ack) throw new Error('server-side video-generator-sync plugin did not acknowledge the attach trigger (install it in the server web profile; no DSH restart is needed once installed)');
     if (!ack.ok) throw new Error(`server attach failed: ${ack.error || 'unknown error'}`);
+    if (ack.deferred === true) {
+      return {
+        kind: 'success',
+        deferred: true,
+        text: `VideoGenerator files synced to server.\nTarget: ${cfg.serverRoot}\nFiles: ${fileSummary}\nSession snapshot deferred: ${ack.reason || 'server session is busy'}\nThe next sync will retry the session snapshot; files are already up to date.`,
+      };
+    }
     return {
       kind: 'success',
-      text: `VideoGenerator synced to server.\nTarget: ${cfg.serverRoot}\nFiles: ${fileSummary}\nSession: ${cfg.sessionId} attached to workspace ${cfg.serverWorkspaceId} by the server plugin.\nNo server DSH restart was performed. Refresh the server DSH page if it was already open.`,
+      text: `VideoGenerator synced to server.\nTarget: ${cfg.serverRoot}\nFiles: ${fileSummary}\nSession: ${cfg.sessionId} ${ack.replaced ? 'snapshot replaced and attached' : 'attached'} to workspace ${cfg.serverWorkspaceId} by the server plugin.\nNo server DSH restart was performed. Refresh the server DSH page if it was already open.`,
     };
   } finally {
     for (const file of [archive, remapped]) {
       try { fs.rmSync(file, { force: true }); } catch {}
     }
-    try { ssh(cfg.server, `sudo -n rm -f ${shellQuote(remoteArchive)} ${shellQuote(remoteSession)}`); } catch {}
+    try { ssh(cfg.server, `sudo -n rm -f ${shellQuote(remoteArchive)} ${shellQuote(remoteSession)} ${shellQuote(stagedSession)}`); } catch {}
   }
 }
 
@@ -1260,7 +1312,7 @@ function statusLocal(cfg, auto = null, handoff = null) {
   }
   if (auto) {
     const state = auto.getState();
-    lines.push(`auto sync: enabled (interval ${state.intervalMinutes}m, debounce ${state.debounceMs}ms, running=${state.running}, syncing=${state.syncing})`);
+    lines.push(`auto sync: enabled (interval ${state.intervalMinutes}m, debounce ${state.debounceMs}ms, running=${state.running}, syncing=${state.syncing}, whileRunning=${state.allowRunning})`);
     if (state.lastSuccessAt) lines.push(`last auto sync: ${state.lastSuccessAt}`);
     if (state.lastError) lines.push(`last auto sync error: ${state.lastError}`);
   } else {
@@ -1377,12 +1429,55 @@ function applyServer(ctx, cfg) {
     const sessionId = payload.sessionId || cfg.sessionId;
     const workspaceId = payload.workspaceId || cfg.serverWorkspaceId;
     const ack = { ok: false, nonce: payload.nonce, sessionId, workspaceId, time: new Date().toISOString() };
+    let stagedSession = null;
     try {
-      await attachWithRetry(registry, workspaceId, sessionId);
-      ack.ok = true;
-      ack.message = 'attached';
+      if (payload.replaceSession === true) {
+        const nonce = String(payload.nonce || '');
+        if (!/^[A-Za-z0-9-]+$/.test(nonce)) throw new Error('invalid sync nonce');
+        stagedSession = path.posix.join(cfg.serverRoot, '.dsh-sync', `session-${nonce}.zstd`);
+        if (!fs.existsSync(stagedSession)) throw new Error('staged session snapshot is missing');
+        const agents = ctx.get?.('agents');
+        const live = agents?.get?.(sessionId);
+        if (live && live.status === 'running') {
+          ack.ok = true;
+          ack.deferred = true;
+          ack.attached = false;
+          ack.reason = 'server session is running; files synced, session snapshot deferred';
+        } else if (live && cfg.replaceLiveServerSession === false) {
+          ack.ok = true;
+          ack.deferred = true;
+          ack.attached = false;
+          ack.reason = 'live server session replacement is disabled';
+        } else {
+          if (live) {
+            const released = await disposeIdleAgent(ctx, sessionId, { timeoutMs: 5000 });
+            if (!released.disposed) {
+              const labels = released.labels?.length ? ` (available: ${released.labels.join(', ')})` : '';
+              throw new Error(`could not release live server session: ${released.error || released.status}${labels}`);
+            }
+            log('server session released for snapshot replacement', sessionId);
+          }
+          const target = remoteSessionFile(cfg);
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          fs.copyFileSync(stagedSession, target);
+          try { fs.chmodSync(target, 0o600); } catch {}
+          await attachWithRetry(registry, workspaceId, sessionId);
+          ack.ok = true;
+          ack.attached = true;
+          ack.replaced = true;
+          ack.message = 'session snapshot replaced and attached';
+        }
+      } else {
+        await attachWithRetry(registry, workspaceId, sessionId);
+        ack.ok = true;
+        ack.message = 'attached';
+      }
     } catch (error) {
       ack.error = String(error?.message || error);
+    } finally {
+      if (stagedSession) {
+        try { fs.rmSync(stagedSession, { force: true }); } catch {}
+      }
     }
     try { fs.writeFileSync(ackPath, JSON.stringify(ack, null, 2)); } catch (error) { log('ack write failed', String(error?.message || error)); }
     try { fs.rmSync(triggerPath, { force: true }); } catch {}
@@ -1416,7 +1511,8 @@ function applyServer(ctx, cfg) {
           const handoffText = handoffState
             ? `enabled (active=${handoffState.active}, autoApproveTools=${handoffState.autoApproveTools}, preset=${cfg.handoffTaskPermissionPreset || 'default'})`
             : 'disabled';
-          return { kind: 'success', text: `plugin: @local/video-generator-sync ${VERSION}\nworkspace: ${ws?.title || cfg.serverWorkspaceId}\nsession: ${cfg.sessionId}\nattached: ${ws?.sessionIds?.includes(cfg.sessionId) ? 'yes' : 'no'}\nserver root: ${cfg.serverRoot}\nsession retention: ${retention}\nhandoff: ${handoffText}` };
+          const live = ctx.get?.('agents')?.get?.(cfg.sessionId);
+          return { kind: 'success', text: `plugin: @local/video-generator-sync ${VERSION}\nworkspace: ${ws?.title || cfg.serverWorkspaceId}\nsession: ${cfg.sessionId}\nattached: ${ws?.sessionIds?.includes(cfg.sessionId) ? 'yes' : 'no'}\nsession live: ${live ? live.status : 'cold'}\nserver root: ${cfg.serverRoot}\nsession retention: ${retention}\nhandoff: ${handoffText}` };
         }
         if (action === 'prune' || action === 'prune-dry') {
           const report = await runSessionRetention({
@@ -1443,6 +1539,17 @@ function applyServer(ctx, cfg) {
 
 export function apply(ctx, config) {
   const cfg = configOf(config);
+  if (cfg.logToFile === true) {
+    const root = cfg.mode === 'local' ? cfg.localRoot : cfg.serverRoot;
+    try {
+      fs.mkdirSync(path.join(root, '.dsh-sync'), { recursive: true });
+      logFile = path.join(root, '.dsh-sync', 'plugin.log');
+    } catch {
+      logFile = null;
+    }
+  } else {
+    logFile = null;
+  }
   applyVideoRoute(ctx, log);
   if (cfg.mode === 'server') {
     // workspaceRegistry is provided by a later-loaded plugin; wait for it

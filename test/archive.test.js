@@ -48,3 +48,24 @@ test('incremental archive only contains the requested files', () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('incremental archive handles non-ASCII and spaced file names', () => {
+  const root = makeTree();
+  const archive = path.join(root, 'unicode.tar.gz');
+  const extract = path.join(root, 'extract');
+  fs.mkdirSync(extract, { recursive: true });
+  const unicodeName = '中文 文件.txt';
+  fs.writeFileSync(path.join(root, 'sub', unicodeName), 'unicode-content');
+  try {
+    buildLocalArchive({ localRoot: root, syncDirs: ['sub'], exclude: ['.env'] }, archive, [
+      'sub/a.txt',
+      `sub/${unicodeName}`,
+    ]);
+    const result = spawnSync(TAR, ['-xzf', archive, '-C', extract], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(path.join(extract, 'sub', 'a.txt'), 'utf8'), 'alpha');
+    assert.equal(fs.readFileSync(path.join(extract, 'sub', unicodeName), 'utf8'), 'unicode-content');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

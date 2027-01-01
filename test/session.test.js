@@ -85,6 +85,32 @@ test('scanZstdFrames rejects malformed data', () => {
   assert.throws(() => scanZstdFrames(Buffer.from('not zstd')), /invalid zstd frame/);
 });
 
+test('a live snapshot drops only the incomplete trailing zstd frame', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-video-sync-session-'));
+  try {
+    const { buffer } = makeSession();
+    const partial = frame(JSON.stringify({ type: 'assistant/message', seq: 1, data: { text: 'still writing' } })).subarray(0, 12);
+    const torn = Buffer.concat([buffer, partial]);
+    assert.throws(() => scanZstdFrames(torn), /truncated|invalid/);
+    const scanned = scanZstdFrames(torn, { allowTruncatedTail: true, withTailInfo: true });
+    assert.equal(scanned.frames.length, 2);
+    assert.equal(scanned.droppedTailBytes, partial.length);
+
+    const source = path.join(dir, 'source.zstd');
+    const target = path.join(dir, 'target.zstd');
+    fs.writeFileSync(source, torn);
+    const result = remapSession(source, target, 'D:\\new', {
+      expectedId: 'session-test',
+      allowTruncatedTail: true,
+    });
+    assert.equal(result.frames, 2);
+    assert.equal(result.droppedTailBytes, partial.length);
+    assert.equal(scanZstdFrames(fs.readFileSync(target)).length, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('session path helpers use the configured roots', () => {
   const cfg = {
     serverSessionRoot: '/srv/state/sessions',

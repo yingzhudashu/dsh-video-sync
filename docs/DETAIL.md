@@ -8,9 +8,10 @@
 |---|---|
 | `index.js` | 注册 `/video-sync`，执行本地/服务器同步，调用 SSH/SCP/tar |
 | `lib/config.js` | 默认配置、配置合并、版本号、平台相关 `tar` 命令 |
-| `lib/session.js` | 查找本地/服务器会话文件；扫描 zstd frames；只重写 header frame |
+| `lib/session.js` | 查找本地/服务器会话文件；扫描 zstd frames；只重写 header frame；live 快照可丢弃尾部不完整 frame |
 | `lib/manifest.js` | 排除规则、本地/远端 manifest、SHA-256、差异比较、服务器 Python 脚本生成 |
-| `lib/auto-sync.js` | 可选自动同步：会话 idle / session flush 触发、定时兜底、并发与 running 保护 |
+| `lib/auto-sync.js` | 可选自动同步：running/idle 触发、启动补同步、flush、定时兜底、follow-up 合并与并发保护 |
+| `lib/live-session.js` | 定位并释放空闲 live agent 的 Cordis lifecycle effect；运行中的 agent 不打断 |
 | `lib/video-route.js` | 鉴权 `/api/video` 路由：Range/HEAD/206/416、分块读取、视频 MIME |
 | `lib/session-retention.js` | 服务器会话保留：扫描、保护规则、备份、通过 workspaceRegistry 删除 |
 | `lib/handoff.js` | 任务书/审批/结果 schema、spool 路径、原子领取与 lease、拉取信号、保留清理 |
@@ -30,6 +31,8 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 4. 修改 header 的 `cwd`（以及可选的 `id`）；
 5. 有路径映射时，解析每个 frame 的 JSON 事件并递归改写字符串中的工作区绝对路径；重新压缩每个 frame；
 6. 无路径映射时保持原行为：只重压缩第一个 frame，后续 frame 原样拼接。
+
+`allowTruncatedTail: true` 用于 live 会话快照：如果并发追加让最后一个 zstd frame 不完整，`scanZstdFrames` 只丢弃该尾部 frame 并返回 `droppedTailBytes`，保留之前所有完整 frame；冷会话或严格模式仍会报错。
 
 路径映射覆盖 Markdown 链接/图片、`present` 交付路径、`<path>` 工具结果和工具参数；本地→服务器和服务器→本地都做。映射器支持 Windows/POSIX 分隔符、大小写不敏感的 Windows 根、Markdown `<...>` 中的空格路径和 `#L` 锚点。工作区外路径不改写。`from-server` 会校验 header id 与配置一致；测试覆盖 header 重写、id 不匹配拒绝、后续 frame 字节不变（无映射）、路径改写和复制时改 id。
 
@@ -53,6 +56,7 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 - `from-server`：先读取服务器全量 manifest；本地只为服务器列出的路径计算 manifest；只下载变化文件；空目录在本地创建；随后重新读取本地 manifest 验证。
 - `incremental: false` 时跳过 manifest，走原始全量 tar 路径。
 - 目标端独有的文件不会被删除；符号链接不同步。
+- Windows bsdtar 无法从 UTF-8 `--files-from` 列表读取非 ASCII 路径：增量归档把 ASCII 路径放进列表文件，非 ASCII/含空格路径直接作为参数传递；非 ASCII 路径过多时回退全量 tar。
 
 ## 服务器热挂载
 
@@ -60,7 +64,11 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 
 - 启动时若配置的会话文件存在，尝试 `attachSession`；
 - 轮询 `<serverRoot>/.dsh-sync/attach.json`；
-- 解析 `{sessionId, workspaceId, nonce}`；
+- 解析 `{sessionId, workspaceId, nonce, replaceSession}`；
+- `replaceSession` 为 true 时，快照位于 `.dsh-sync/session-<nonce>.zstd`：
+  - 目标会话 live 且 idle：`disposeIdleAgent` 在 AgentRegistry/所有已注册 Cordis fiber 中查找 `agentLoop.lifecycle(<sessionId>)` effect，调用 disposer 释放写句柄；随后替换会话文件；
+  - 目标会话 running：不打断，文件已同步，ack 返回 `deferred: true` 与原因；本地在 `autoSyncDeferredRetryMs` 后重试；
+  - 目标会话不 live：直接替换会话文件；
 - 调用 `workspaceRegistry.get(workspaceId).attachSession(sessionId)`；
 - 写回 `attach-result.json`，包含 `ok`、`nonce`、时间与错误信息；
 - 删除触发器。
@@ -71,11 +79,14 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 
 `autoSync: true` 时，`applyLocal` 安装 `installAutoSync`：
 
-- 监听 `agent/status`：目标 `sessionId` 从 `running` 进入 `idle` 后，防抖 `autoSyncDebounceMs` 触发 `to-server`；
-- 监听 `session-persistence/flush`：`sessionIds` 包含目标会话时标记 dirty，若 idle 则防抖触发；
-- 监听 `agent/disposed`：目标离开 registry 时把 running 状态置为 false，不取消已排队的同步；
-- `setInterval`：每 `autoSyncIntervalMinutes` 分钟触发一次兜底同步，用于捕获不产生会话事件的工作区文件变化；
-- 目标 running 时跳过；同一时间只允许一个同步；手动 `to-server` / `from-server` 共用同一个 gate；
+- 监听 `agent/status`：目标 `sessionId` 进入 `running` 或 `idle` 后，防抖 `autoSyncDebounceMs` 触发 `to-server`；
+- 监听 `session-persistence/flush`：`sessionIds` 包含目标会话时标记 dirty，running 或 idle 都可防抖触发；
+- 监听 `agent/disposed`：目标离开 registry 时把 running 状态置为 false，若有待同步内容则调度；
+- 启动补同步：`autoSyncStartDelayMs` 后执行一次 `startup`，插件重载或 DSH 启动后立即追平；
+- `setInterval`：每 `autoSyncIntervalMinutes` 分钟触发一次兜底同步，running 时也生效；
+- `autoSyncWhileRunning` 默认 true；设为 false 时恢复“running 暂停、idle 再同步”；
+- 同步进行中到达的触发合并为一次 follow-up；被服务器延后的会话快照在 `autoSyncDeferredRetryMs` 后重试；
+- 同一时间只允许一个同步；手动 `to-server` / `from-server` 共用同一个 gate；
 - 两次自动尝试之间至少间隔 `autoSyncMinIntervalMs`；
 - 只做本地→服务器，不做自动拉回；自动同步只在本地 DSH 进程运行期间存在；
 - 插件卸载时通过 `ctx.effect` 清理监听器和定时器。
@@ -166,7 +177,7 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 - SSH 命令中的路径使用 shell 单引号转义。
 - 上传 tar 先校验本地/远端 SHA-256，再解压。
 - 同步完成后重新比对 manifest；不一致则报错。
-- `from-server` 通过 `ctx.get('agents').get(sessionId)` 检查本地目标是否 live；live 时拒绝覆盖，避免本地运行中的写入方与导入竞争。
+- `from-server` 通过 `ctx.get('agents').get(sessionId)` 检查本地目标是否 live；live 时拒绝覆盖，避免本地运行中的写入方与导入竞争。`to-server` 不再因本地 running 或服务器 live 而整体拒绝：本地快照等待 flush 并容忍尾部不完整 frame，服务器仅在目标 idle 时释放旧 live agent 并替换；服务器 running 时只延后会话快照。
 - `from-server` 写回前保留 `.bak` 备份。
 - `.env` 和 `.env.*` 默认排除；GitHub token、SSH 密钥不进入仓库。
 
@@ -191,7 +202,8 @@ DSH base profile 启用 HMR 时：
 - 本地会话路径查找；
 - 插件版本一致、本地命令注册、服务器模式命令注册与进程内 attach；
 - live 会话拒绝覆盖（由手动集成测试覆盖）；
-- 自动同步：默认关闭、idle 触发、running 跳过、session flush 防抖、定时兜底、skipped 结果、dispose 清理。
+- 自动同步：默认关闭、running/idle 触发、running 时 flush、`autoSyncWhileRunning: false`、启动补同步、同步中 follow-up、session flush 防抖、定时兜底、skipped 结果、dispose 清理。
+- 会话快照与 live 释放：不完整尾帧丢弃、`findAgentLifecycleDisposer` 扫描所有 Cordis fiber、空闲 agent 释放、运行中 agent 不打断、非 ASCII 增量归档。
 - 会话保留：保护 live/pinned/archived/target/最近 N 个；仅删除超过窗口的会话；备份后删除；投影缓存清理。
 - 任务流转：默认自动执行、发送前审批、缺少审批 blocked、审批后不限制工具、任务会话创建与提示词、结果回退、产物缺失降级、超时取消、lease/重试/幂等、信号领取/ack/过期、handoff 保留清理。
 - 任务流转补充：global prepend 审批监听、agent 作用域监听、重载接管、`/handoff cancel`、取消控制文件。

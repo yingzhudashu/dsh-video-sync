@@ -5,6 +5,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { apply, name, inject, VERSION } from '../index.js';
 
+async function waitFor(check, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = check();
+    if (value) return value;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error('timed out waiting for condition');
+}
+
 function makeCtx(services = {}) {
   const commands = new Map();
   const disposers = [];
@@ -115,7 +125,87 @@ test('server mode registers the command and attaches a delivered session in-proc
     assert.deepEqual(workspace.sessionIds, [sessionId]);
     const status = await command.handler({ rawInput: 'status', agent: {}, attachments: [] });
     assert.match(status.text, /attached: yes/);
-    assert.match(status.text, /plugin: @local\/video-generator-sync 1\.5\.2/);
+    assert.match(status.text, /plugin: @local\/video-generator-sync 1\.6\.0/);
+  } finally {
+    for (const dispose of disposers.reverse()) dispose();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('server trigger replaces an idle live session and defers while it is running', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-video-sync-replace-'));
+  const sessionId = 'session-test';
+  const projectDir = '--project--';
+  const sessionDir = path.join(root, 'sessions', projectDir, sessionId);
+  fs.mkdirSync(sessionDir, { recursive: true });
+  const target = path.join(sessionDir, 'session.v4.jsonl.zstd');
+  fs.writeFileSync(target, 'old');
+  const workspace = {
+    title: 'demo',
+    sessionIds: [],
+    async attachSession(id) { if (!this.sessionIds.includes(id)) this.sessionIds.push(id); },
+  };
+  const registry = { get: (id) => (id === 'workspace-test' ? workspace : undefined) };
+  const effectMeta = Symbol.for('cordis.effect');
+  let live = true;
+  let status = 'idle';
+  const disposer = async () => { live = false; };
+  disposer[effectMeta] = { label: `agentLoop.lifecycle(${sessionId})`, children: [] };
+  const agents = {
+    ctx: { fiber: { _disposables: [disposer], parent: null } },
+    get: (id) => (id === sessionId && live ? { id, status } : undefined),
+  };
+  const { ctx, disposers } = makeCtx({ workspaceRegistry: registry, agents });
+  const syncDir = path.join(root, '.dsh-sync');
+  fs.mkdirSync(syncDir, { recursive: true });
+  const trigger = path.join(syncDir, 'attach.json');
+  const ackFile = path.join(syncDir, 'attach-result.json');
+  const writeTrigger = (nonce) => {
+    fs.writeFileSync(path.join(syncDir, `session-${nonce}.zstd`), `snapshot-${nonce}`);
+    fs.writeFileSync(trigger, JSON.stringify({
+      sessionId,
+      workspaceId: 'workspace-test',
+      nonce,
+      replaceSession: true,
+    }));
+  };
+  try {
+    apply(ctx, {
+      mode: 'server',
+      serverRoot: root,
+      serverSessionRoot: path.join(root, 'sessions'),
+      serverSessionProjectDir: projectDir,
+      serverWorkspaceId: 'workspace-test',
+      sessionId,
+      pollMs: 20,
+      handoffEnabled: false,
+    });
+
+    writeTrigger('nonce-idle');
+    const idleAck = await waitFor(() => {
+      if (!fs.existsSync(ackFile)) return null;
+      const ack = JSON.parse(fs.readFileSync(ackFile, 'utf8'));
+      return ack.nonce === 'nonce-idle' ? ack : null;
+    });
+    assert.equal(idleAck.ok, true);
+    assert.equal(idleAck.replaced, true);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'snapshot-nonce-idle');
+    assert.equal(live, false);
+    assert.equal(fs.existsSync(path.join(syncDir, 'session-nonce-idle.zstd')), false);
+    assert.ok(workspace.sessionIds.includes(sessionId));
+
+    live = true;
+    status = 'running';
+    writeTrigger('nonce-running');
+    const runningAck = await waitFor(() => {
+      const ack = JSON.parse(fs.readFileSync(ackFile, 'utf8'));
+      return ack.nonce === 'nonce-running' ? ack : null;
+    });
+    assert.equal(runningAck.ok, true);
+    assert.equal(runningAck.deferred, true);
+    assert.match(runningAck.reason, /running/);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'snapshot-nonce-idle');
+    assert.equal(live, true);
   } finally {
     for (const dispose of disposers.reverse()) dispose();
     fs.rmSync(root, { recursive: true, force: true });

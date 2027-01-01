@@ -20,7 +20,7 @@
 - **服务器 DSH 不需要重启。** 服务器插件通过 `workspaceRegistry.get(workspaceId).attachSession(sessionId)` 在现有进程中挂载会话。
 - 需要的是**刷新页面**：已打开的 DSH 页面刷新后，才会显示新注册的命令或新导入的会话。
 - `from-server` 是 handoff 操作。如果目标会话在本地 DSH 中已经是 live agent，插件会拒绝覆盖。此时需要让目标会话变冷：关闭目标会话；若关闭后 agent 仍然 live，则重启本地 DSH 后**不要打开目标会话**，再从另一个本地会话执行 `from-server`。这是本地写入安全要求，不是服务器重启，也不是电脑重启。
-- 自动同步默认关闭，开启后也不会在本地目标会话 running 时上传；它只做本地→服务器，不自动拉回。
+- 自动同步默认关闭；开启后**本地目标会话 running 时也会持续同步文件与已完成轮次的会话快照**。它只做本地→服务器，不自动拉回。服务器端若目标会话空闲（live 但 idle），插件会在进程内释放旧句柄、替换快照并重新挂载；若服务器端正在运行，则先同步文件，会话快照延后重试。
 
 ## 工作方式
 
@@ -30,13 +30,14 @@
 2. 通过 SSH 在服务器上生成同一筛选范围的 manifest。
 3. 只上传缺失或变化的文件/目录；空目录也会同步。
 4. 只重写会话 zstd 日志的第一个 header frame，把 `cwd` 映射到服务器工作区；后续 frames 原样保留。
-5. 写入服务器会话目录和 `.dsh-sync/attach.json` 触发器。
+5. 把会话快照暂存到 `.dsh-sync/session-<nonce>.zstd`，写入 `.dsh-sync/attach.json` 触发器。
 
 服务器插件：
 
 1. 轮询 `.dsh-sync/attach.json`。
-2. 在 DSH 进程内调用 `workspaceRegistry.get(workspaceId).attachSession(sessionId)`。
-3. 写回 `.dsh-sync/attach-result.json`，本地端看到 `ok: true` 后结束。
+2. 若目标会话 live 且 idle，通过其 Cordis lifecycle effect 释放旧 agent，替换会话文件；若正在运行则只同步文件并延后会话快照。
+3. 在 DSH 进程内调用 `workspaceRegistry.get(workspaceId).attachSession(sessionId)`。
+4. 写回 `.dsh-sync/attach-result.json`，本地端看到 `ok: true` 后结束。
 
 ## 安装
 
@@ -93,9 +94,13 @@ C:\Users\<you>\Documents\dsh-video-sync
     serverWorkspaceId: ...
     incremental: true
     autoSync: true
+    autoSyncWhileRunning: true
+    autoSyncStartDelayMs: 5000
     autoSyncDebounceMs: 2000
     autoSyncMinIntervalMs: 30000
     autoSyncIntervalMinutes: 15
+    autoSyncDeferredRetryMs: 60000
+    replaceLiveServerSession: true
     handoffEnabled: true
     handoffAutoExecute: true
     handoffTaskPermissionPreset: danger-full-access
@@ -120,9 +125,14 @@ C:\Users\<you>\Documents\dsh-video-sync
 | `exclude` | 排除模式（按路径段匹配，支持 `*`） |
 | `incremental` | `false` 时强制全量 tar 传输，用于排查问题 |
 | `autoSync` | 是否开启自动本地→服务器同步，默认 `false` |
+| `autoSyncWhileRunning` | 目标会话 running 时是否继续同步，默认 `true`；设为 `false` 恢复旧的暂停行为 |
+| `autoSyncStartDelayMs` | 插件启动/重载后的补同步延迟，默认 5000 |
 | `autoSyncDebounceMs` | 回合结束/日志 flush 后的防抖毫秒数，默认 2000 |
 | `autoSyncMinIntervalMs` | 两次自动尝试的最小间隔，默认 30000 |
 | `autoSyncIntervalMinutes` | 定时兜底间隔（分钟），默认 15；0 关闭定时器 |
+| `autoSyncDeferredRetryMs` | 会话快照被服务器延后时的重试间隔，默认 60000 |
+| `replaceLiveServerSession` | 是否允许释放空闲的 live 服务器会话并替换快照，默认 `true`；正在运行的服务器会话始终不打断 |
+| `logToFile` | 是否把插件日志追加到 `<root>/.dsh-sync/plugin.log`，默认 `false` |
 | `sessionRetentionEnabled` | 是否启用服务器会话保留；默认 false，服务器 profile 已开启 |
 | `sessionRetentionDays` | 会话保留天数，默认 30；0 不按时间清理 |
 | `sessionRetentionKeep` | 始终保留最近多少个会话，默认 20 |
@@ -179,31 +189,44 @@ C:\Users\<you>\Documents\dsh-video-sync
 
 ## 自动同步（可选，默认关闭）
 
-确认采用“回合结束同步 + 15 分钟兜底”后，在本地插件配置中开启：
+确认开启自动同步后，在本地插件配置中设置：
 
 ```yaml
 - id: video-generator-sync
   config:
     autoSync: true
+    autoSyncWhileRunning: true
+    autoSyncStartDelayMs: 5000
     autoSyncDebounceMs: 2000
     autoSyncMinIntervalMs: 30000
     autoSyncIntervalMinutes: 15
+    autoSyncDeferredRetryMs: 60000
+    replaceLiveServerSession: true
 ```
 
 触发逻辑：
 
-1. 监听 `agent/status`：配置的目标会话从 `running` 变为 `idle` 后，等待 `autoSyncDebounceMs`（默认 2 秒）再执行 `to-server`。
-2. 监听 `session-persistence/flush`：目标会话的持久化日志发生变化时标记 dirty，并在 idle 时防抖触发。
-3. 定时兜底：每 `autoSyncIntervalMinutes`（默认 15 分钟）执行一次，用于捕获不产生会话事件的本地工作区文件变化。
+1. 监听 `agent/status`：目标会话进入 `running` 或 `idle` 后，等待 `autoSyncDebounceMs`（默认 2 秒）再执行 `to-server`。
+2. 监听 `session-persistence/flush`：目标会话的持久化日志发生变化时标记 dirty，并在 running 或 idle 时都可防抖触发。
+3. 启动补同步：插件启动/重载后等待 `autoSyncStartDelayMs`（默认 5 秒）执行一次，立即追平。
+4. 定时兜底：每 `autoSyncIntervalMinutes`（默认 15 分钟）执行一次，用于捕获不产生会话事件的本地工作区文件变化，running 时也生效。
+
+运行中会话的快照：
+
+- 读取本地会话前先调用 `sessionPersistence.flush()` 等待持久化屏障；
+- 并发追加可能让最后一个 zstd frame 不完整，插件只丢弃这个尾部不完整 frame，之前的已完成轮次照常同步；
+- 服务器端目标会话 live 且 idle 时，插件释放旧 agent、替换会话文件并重新挂载；
+- 服务器端目标会话正在运行时不打断：文件照常同步，会话快照延后，并在 `autoSyncDeferredRetryMs` 后重试。
 
 保护：
 
-- 目标本地会话处于 `running` 时跳过；
+- 默认在目标本地会话 `running` 时继续同步；`autoSyncWhileRunning: false` 可恢复旧的暂停行为；
 - 同一时间只允许一个同步操作，手动 `/video-sync to-server` / `from-server` 也共用这个锁；
 - 两次自动尝试之间至少间隔 `autoSyncMinIntervalMs`（默认 30 秒）；
+- 同步进行中到达的新触发会合并为一次 follow-up；
 - 只做本地→服务器，不做自动拉回；
 - 自动同步只在本地 DSH 进程运行期间生效。DSH 关闭后不会触发；需要脱离 DSH 的定时任务，要另外做独立 CLI + 系统计划任务；
-- 单写者原则仍然有效：自动同步开启时，不要在服务器端同时编辑同一会话。
+- 单写者原则仍然有效：自动同步开启时，不要在服务器端同时编辑同一会话；服务器端若正在运行，插件只同步文件、不替换会话。
 
 `/video-sync status` 会显示 `auto sync: enabled/disabled`、目标是否 running/syncing、上次成功时间和上次错误。
 
@@ -314,9 +337,13 @@ DSH 会把 Markdown 链接、图片和 `present` 交付文件记录为绝对路�
 
 ### 服务器端会话仍在 live 时
 
-DSH 会把已经打开的服务器会话保留在内存中并持有 `session.lock`。如果此时本地覆盖会话文件，服务器页面仍会显示旧内存历史（包括旧的本地路径）。v1.3.2 起，本地 `to-server` 会检查该锁并拒绝覆盖 live 服务器会话。
+DSH 会把已经打开的服务器会话保留在内存中并持有 `session.lock`。v1.6.0 起，本地 `to-server` 不再因为服务器会话 live 而拒绝同步：
 
-如果服务器页面已经持有旧会话：关闭服务器会话并刷新，或对服务器 DSH 做一次重启来释放 live agent、重新加载修正后的会话文件。这是针对“已经打开的旧服务器会话”的一次性重载；正常的本地→服务器同步本身仍然不重启 DSH。切回服务器继续工作前，先关闭/重载服务器页面，让 live 锁释放。
+- 服务器端目标会话 **live 且 idle**：服务器插件通过该会话的 Cordis lifecycle effect 释放旧 agent，替换为最新会话文件，再重新挂载；不需要重启服务器 DSH；
+- 服务器端目标会话 **正在运行**：文件继续同步，会话快照延后，避免打断服务器上的执行；后续同步会自动重试；
+- 替换后服务器页面如果仍显示旧内存历史，刷新页面即可看到新快照。
+
+`replaceLiveServerSession: false` 可以关闭“释放空闲 live 会话并替换快照”的行为；正在运行的服务器会话在任何配置下都不会被打断。
 
 ## 视频预览
 
@@ -384,7 +411,8 @@ GitHub Actions 会在 Node.js 24 上运行相同测试。
   - 会话 header 的 `cwd` 正确映射回本地；
   - live 目标会话会被拒绝覆盖；
 - 排除的配音/模型/试听目录、`output/`、`tmp/archive/` 均未出现在服务器同步目录。
-- 自动同步单元测试覆盖：回合结束触发、running 时跳过、session flush 防抖、15 分钟定时兜底、并发/跳过结果、dispose 清理。
+- 自动同步单元测试覆盖：running/idle 触发、running 时 flush、`autoSyncWhileRunning: false`、session flush 防抖、启动补同步、同步中 follow-up、15 分钟定时兜底、并发/跳过结果、dispose 清理。
+- 会话快照测试覆盖：不完整尾帧丢弃、空闲 live agent 释放、运行中 agent 不打断、非 ASCII/含空格文件名的增量归档。
 - 任务流转单元测试覆盖：默认自动执行、发送前审批、缺少审批 blocked、审批后不限制工具、任务会话创建与提示词投递、结果回退、产物缺失降级、超时取消、lease/重试/幂等、拉取信号领取/ack/过期、handoff 保留清理。
 - 任务流转单元测试还覆盖：agent 作用域/global prepend 审批监听、插件重载后接管运行中任务、`/handoff cancel` 和取消控制文件。
 - 任务流转端到端实测（2027-01-01）：
