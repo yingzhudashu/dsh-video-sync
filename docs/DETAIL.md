@@ -81,12 +81,15 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 ### 多会话队列（v1.7.0）
 
 - 配置：主 `sessionId` 加 `additionalSessionIds`；`configOf` 规范化为 `syncSessionIds`（去重、过滤非法 ID、主会话始终在队列中）。
+- 工作区发现（v1.9.0）：`syncWorkspaceSessions: true` 时，`resolveSyncSessionIds` 从 `workspaceRegistry.get(localWorkspaceId)` 读取会话，排除已归档（除非 `syncArchivedWorkspaceSessions: true`）和 subagent，并自动加入队列；`installAutoSync` 通过 `getTargetIds` 回调动态监听新会话。
 - 本地 `to-server`：共享文件只同步一次；然后按队列顺序逐个生成会话快照、上传到 `.dsh-sync/session-<nonce>.zstd`、写 trigger、等待 ack；每个 ack 后等待服务器清除 trigger，避免下一会话的 trigger 被误删。
 - 服务器 `processTrigger` 使用 payload 的 `sessionId` 计算 `remoteSessionFile(cfg, sessionId)`，逐个释放/替换/挂载；一个服务器会话 running 只延后该会话，其他会话继续。
 - `from-server`：文件拉取一次；逐个下载冷会话并写回本地；本地 live 的会话跳过；全部 live 时返回 skipped。
 - 自动同步：`auto-sync.js` 监听 `syncSessionIds` 中任意会话的 `agent/status`、`session-persistence/flush`。
 - 保留/清理：`session-retention.js` 与 `session-cleanup.js` 保护所有 `syncSessionIds`，不只主会话。
+- 工作区保护：`syncWorkspaceSessions: true` 时，保留策略保护目标服务器工作区的全部会话；手动清理拒绝删除目标工作区中的任何会话。
 - 服务器启动时：挂载 `syncSessionIds` 以及目标工作区现有成员中文件存在的会话。
+- 新会话导入：目标服务器会话文件尚不存在时，先原子写入文件再 `attachSession`；已有文件时才在 live 替换前预挂载，避免“session persistence holds no such session”。
 
 ## 自动同步（本地 → 服务器，默认关闭）
 
@@ -216,7 +219,7 @@ DSH base profile 启用 HMR 时：
 - 插件版本一致、本地命令注册、服务器模式命令注册与进程内 attach；
 - live 会话拒绝覆盖（由手动集成测试覆盖）；
 - 自动同步：默认关闭、running/idle 触发、running 时 flush、`autoSyncWhileRunning: false`、多会话目标、启动补同步、同步中 follow-up、session flush 防抖、定时兜底、skipped 结果、dispose 清理。
-- 多会话配置/路径：`additionalSessionIds` 规范化、`syncSessionIds` 去重、`remoteSessionFile(cfg, sessionId)` 多会话路径、服务器 refresh 挂载多个会话。
+- 多会话配置/路径：`additionalSessionIds` 规范化、`syncSessionIds` 去重、`remoteSessionFile(cfg, sessionId)` 多会话路径、服务器 refresh 挂载多个会话、工作区会话动态发现、新会话先写入再挂载、工作区级保留/清理保护。
 - 会话显示稳定性：内容哈希相同跳过替换、原子临时文件替换、替换后 live 恢复、本地 running 期间 live 替换节流、本地回合结束立即刷新。
 - 回合边界：live 快照裁剪到最后一个 `turn/end`；`readSessionEvents` / `lastCompletedTurnSeq` / `stripTrailingEndSeed` 支持边界与恢复标记处理。
 - 会话快照与 live 释放：不完整尾帧丢弃、`findAgentLifecycleDisposer` 扫描所有 Cordis fiber、空闲 agent 释放、运行中 agent 不打断、非 ASCII 增量归档。

@@ -82,6 +82,9 @@ test('autoSync is off by default and numeric fields are normalized', () => {
   assert.equal(cfg.autoSync, true);
   assert.equal(cfg.autoSyncIntervalMinutes, 5);
   assert.equal(cfg.autoSyncDebounceMs, 250);
+  const workspaceCfg = configOf({ mode: 'local', syncWorkspaceSessions: 'true', syncArchivedWorkspaceSessions: true });
+  assert.equal(workspaceCfg.syncWorkspaceSessions, true);
+  assert.equal(workspaceCfg.syncArchivedWorkspaceSessions, true);
 });
 
 test('additionalSessionIds are normalized into syncSessionIds', () => {
@@ -187,6 +190,24 @@ test('auto sync listens to every configured session', async () => {
   clock.advance(10);
   await flush();
   assert.equal(calls, 2);
+});
+
+test('auto sync follows dynamically discovered workspace sessions', async () => {
+  const { ctx, handlers } = makeCtx();
+  const clock = makeTimers();
+  let calls = 0;
+  let targets = ['session-test'];
+  installAutoSync(ctx, config({ syncSessionIds: ['session-test'] }), async () => { calls++; return { kind: 'success' }; }, () => {}, {
+    timers: clock.timers,
+    now: clock.now,
+    getTargetIds: () => targets,
+  });
+  const status = [...handlers.get('agent/status')][0];
+  targets = ['session-test', 'session-new'];
+  status({ agent: { id: 'session-new' }, status: 'running' });
+  clock.advance(10);
+  await flush();
+  assert.equal(calls, 1);
 });
 
 test('session flush schedules a debounced sync when idle', async () => {

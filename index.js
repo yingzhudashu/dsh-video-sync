@@ -275,6 +275,31 @@ function configuredSessionIds(cfg) {
     : [cfg.sessionId];
 }
 
+/**
+ * Effective local→server session queue: explicit primary/additional sessions
+ * plus, when enabled, every non-archived ordinary session accounted by the
+ * configured workspace. Subagent sessions are not independent sync targets.
+ */
+export function resolveSyncSessionIds(ctx, cfg) {
+  const ids = new Set(configuredSessionIds(cfg));
+  if (cfg.syncWorkspaceSessions !== true) return [...ids];
+  try {
+    const registry = ctx.get?.('workspaceRegistry');
+    const workspace = registry?.get?.(cfg.localWorkspaceId);
+    const archived = new Set(registry?.archivedSessionIds ?? []);
+    const headers = new Map((workspace?.getSessionHeaders?.() ?? []).map((header) => [header.id, header]));
+    for (const sessionId of workspace?.sessionIds ?? []) {
+      const header = headers.get(sessionId);
+      if (header?.origin === 'subagent') continue;
+      if (cfg.syncArchivedWorkspaceSessions !== true && archived.has(sessionId)) continue;
+      ids.add(sessionId);
+    }
+  } catch {
+    // Keep explicit IDs when the workspace registry is unavailable.
+  }
+  return [...ids];
+}
+
 async function waitForTriggerGone(server, triggerPath, timeoutMs = 5000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -310,7 +335,7 @@ async function sessionFilesEquivalent(stagedPath, targetPath) {
 
 async function syncToServer(ctx, cfg) {
   if (!fs.existsSync(cfg.localRoot)) throw new Error(`local root missing: ${cfg.localRoot}`);
-  const sessionIds = configuredSessionIds(cfg);
+  const sessionIds = resolveSyncSessionIds(ctx, cfg);
   const agents = ctx.get?.('agents');
   const liveSessions = sessionIds.filter((sessionId) => Boolean(agents?.get?.(sessionId)));
   if (liveSessions.length) {
@@ -433,8 +458,13 @@ async function syncToServer(ctx, cfg) {
         }
       } catch (error) {
         const message = String(error?.message || error);
-        sessionErrors.push(`${sessionId}: ${message}`);
-        log('session sync failed', sessionId, message);
+        if (message.startsWith('local DSH session not found')) {
+          sessionLines.push(`Session ${sessionId}: skipped (local session file not materialized yet)`);
+          log('session sync skipped: local session file not found', sessionId);
+        } else {
+          sessionErrors.push(`${sessionId}: ${message}`);
+          log('session sync failed', sessionId, message);
+        }
       } finally {
         try { fs.rmSync(sessionRemapped, { force: true }); } catch {}
         try { ssh(cfg.server, `sudo -n rm -f ${shellQuote(sessionRemote)} ${shellQuote(stagedSession)}`); } catch {}
@@ -463,7 +493,7 @@ async function syncToServer(ctx, cfg) {
 
 async function syncFromServer(ctx, cfg) {
   const stamp = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
-  const sessionIds = configuredSessionIds(cfg);
+  const sessionIds = resolveSyncSessionIds(ctx, cfg);
   const agents = ctx.get?.('agents');
   let remoteManifest = null;
   let changed = null;
@@ -496,6 +526,7 @@ async function syncFromServer(ctx, cfg) {
   }
   const pulled = [];
   const skipped = [];
+  const missing = [];
   const errors = [];
   for (const sessionId of sessionIds) {
     if (agents?.get?.(sessionId)) {
@@ -505,6 +536,11 @@ async function syncFromServer(ctx, cfg) {
     const localRemapped = path.join(os.tmpdir(), `dsh-vg-pull-session-${stamp}-${sessionId}.zstd`);
     try {
       const remoteSession = remoteSessionFile(cfg, sessionId);
+      const remoteState = ssh(cfg.server, `sudo -n test -f ${shellQuote(remoteSession)} && echo present || echo missing`).trim();
+      if (remoteState !== 'present') {
+        missing.push(sessionId);
+        continue;
+      }
       await downloadRemoteFile(cfg.server, remoteSession, localRemapped);
       const target = localSessionFile(cfg, sessionId, { create: true });
       remapSession(localRemapped, localRemapped, cfg.localCwd, {
@@ -535,13 +571,19 @@ async function syncFromServer(ctx, cfg) {
   }
   if (errors.length) throw new Error(`session pull failed: ${errors.join('; ')}`);
   if (!pulled.length) {
+    const parts = [];
+    if (skipped.length) parts.push(`live local: ${skipped.join(', ')}`);
+    if (missing.length) parts.push(`not on server: ${missing.join(', ')}`);
     return {
       kind: 'skipped',
-      text: `All configured sessions are live in local DSH; close them or run /video-sync from-server from another session. Skipped: ${skipped.join(', ')}`,
+      text: `No configured sessions could be pulled. ${parts.join('; ')}`,
     };
   }
   const sessionText = pulled.map(({ sessionId, target }) => `Session ${sessionId}: ${target}`).join('\n');
-  const skippedText = skipped.length ? `\nSkipped live local sessions: ${skipped.join(', ')}` : '';
+  const skippedParts = [];
+  if (skipped.length) skippedParts.push(`live local: ${skipped.join(', ')}`);
+  if (missing.length) skippedParts.push(`not on server: ${missing.join(', ')}`);
+  const skippedText = skippedParts.length ? `\nSkipped sessions (${skippedParts.join('; ')})` : '';
   return {
     kind: 'success',
     text: `VideoGenerator pulled from server.\nLocal root: ${cfg.localRoot}\nFiles: ${fileSummary}\n${sessionText}${skippedText}\nLocal DSH page may need a refresh or reopening the session; no server restart was performed. A backup of the previous local session file was kept as <target>.bak.`,
@@ -1425,13 +1467,16 @@ function installServerHandoff(ctx, cfg, log) {
   return { executor };
 }
 
-function statusLocal(cfg, auto = null, handoff = null) {
+function statusLocal(cfg, auto = null, handoff = null, sessionIds = null) {
   const lines = [];
-  const sessionIds = configuredSessionIds(cfg);
+  const targets = Array.isArray(sessionIds) ? sessionIds : configuredSessionIds(cfg);
   lines.push(`plugin: @local/video-generator-sync ${VERSION}`);
   lines.push(`local root: ${cfg.localRoot} (${fs.existsSync(cfg.localRoot) ? 'present' : 'missing'})`);
-  lines.push(`configured sessions: ${sessionIds.length}`);
-  for (const sessionId of sessionIds) {
+  if (cfg.syncWorkspaceSessions === true) {
+    lines.push(`workspace session discovery: enabled (workspace ${cfg.localWorkspaceId})`);
+  }
+  lines.push(`configured sessions: ${targets.length}`);
+  for (const sessionId of targets) {
     try {
       const file = localSessionFile(cfg, sessionId);
       lines.push(`local session ${sessionId}: ${file} (${fs.statSync(file).size} bytes)`);
@@ -1457,7 +1502,7 @@ function statusLocal(cfg, auto = null, handoff = null) {
     lines.push('handoff: disabled');
   }
   try {
-    const checks = sessionIds.map((sessionId) => {
+    const checks = targets.map((sessionId) => {
       const remote = remoteSessionFile(cfg, sessionId);
       const lockPath = path.posix.join(path.posix.dirname(remote), 'session.lock');
       return `sudo -n test -f ${shellQuote(remote)} && echo 'server session ${sessionId}: present' || echo 'server session ${sessionId}: missing'; sudo -n test -e ${shellQuote(lockPath)} && echo 'server session ${sessionId} state: live' || echo 'server session ${sessionId} state: cold'`;
@@ -1486,7 +1531,9 @@ function applyLocal(ctx, cfg) {
   const gate = createSyncGate();
   let auto = null;
   if (cfg.autoSync) {
-    auto = installAutoSync(ctx, cfg, () => gate.run(() => syncToServer(ctx, cfg)), log);
+    auto = installAutoSync(ctx, cfg, () => gate.run(() => syncToServer(ctx, cfg)), log, {
+      getTargetIds: () => resolveSyncSessionIds(ctx, cfg),
+    });
   }
   let handoff = null;
   try {
@@ -1513,7 +1560,7 @@ function applyLocal(ctx, cfg) {
           const result = await gate.run(() => syncFromServer(ctx, cfg));
           return result.kind === 'skipped' ? { kind: 'error', text: result.text } : result;
         }
-        if (action === 'status') return { kind: 'success', text: statusLocal(cfg, auto, handoff) };
+        if (action === 'status') return { kind: 'success', text: statusLocal(cfg, auto, handoff, resolveSyncSessionIds(ctx, cfg)) };
         return { kind: 'error', text: 'Usage: /video-sync [to-server|from-server|status]' };
       } catch (error) {
         return { kind: 'error', text: `video-sync failed: ${String(error?.message || error)}` };
@@ -1607,7 +1654,9 @@ function applyServer(ctx, cfg) {
         } else {
           // Keep workspace membership present before any live-agent release so
           // the session never disappears from the workspace while it is swapped.
-          if (!attached) await attachWithRetry(registry, workspaceId, sessionId);
+          // A brand-new session has no server file yet: write it first, then
+          // attach after the rename below.
+          if (!attached && fs.existsSync(target)) await attachWithRetry(registry, workspaceId, sessionId);
           const targetDir = path.dirname(target);
           fs.mkdirSync(targetDir, { recursive: true });
           // Prepare the new file beside the target first, then rename it into
@@ -1742,7 +1791,8 @@ function applyServer(ctx, cfg) {
             const sessionLive = ctx.get?.('agents')?.get?.(sessionId);
             return `- ${sessionId}: attached=${ws?.sessionIds?.includes(sessionId) ? 'yes' : 'no'}, live=${sessionLive ? sessionLive.status : 'cold'}`;
           }).join('\n');
-          return { kind: 'success', text: `plugin: @local/video-generator-sync ${VERSION}\nworkspace: ${ws?.title || cfg.serverWorkspaceId}\nsession: ${cfg.sessionId}\nattached: ${ws?.sessionIds?.includes(cfg.sessionId) ? 'yes' : 'no'}\nsession live: ${live ? live.status : 'cold'}\nconfigured sessions:\n${sessionLines}\nserver root: ${cfg.serverRoot}\nsession retention: ${retention}\nhandoff: ${handoffText}` };
+          const workspaceSync = cfg.syncWorkspaceSessions === true ? 'enabled (all non-archived workspace sessions)' : 'disabled';
+          return { kind: 'success', text: `plugin: @local/video-generator-sync ${VERSION}\nworkspace: ${ws?.title || cfg.serverWorkspaceId}\nsession: ${cfg.sessionId}\nattached: ${ws?.sessionIds?.includes(cfg.sessionId) ? 'yes' : 'no'}\nsession live: ${live ? live.status : 'cold'}\nworkspace sync: ${workspaceSync}\nconfigured sessions:\n${sessionLines}\nserver root: ${cfg.serverRoot}\nsession retention: ${retention}\nhandoff: ${handoffText}` };
         }
         if (action === 'prune' || action === 'prune-dry') {
           const report = await runSessionRetention({

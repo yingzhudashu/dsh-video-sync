@@ -2,11 +2,11 @@
 
 ## 结论
 
-本轮对 `@local/video-generator-sync` v1.5.0 做了单元测试、静态检查、服务器/本地真实运行环境检查和双向任务流转端到端验收；v1.5.1/v1.5.2 补充了测试会话清理、冷启动修复与延迟去重；v1.6.0 补充了运行中自动同步、空闲 live 服务器会话替换与 Unicode 增量归档修复；v1.7.0 补充了多会话同步队列；v1.8.0/v1.8.1 补充了会话显示稳定性与回合边界完整性优化。**所有验收项通过，未发现阻塞性缺陷。**
+本轮对 `@local/video-generator-sync` v1.5.0 做了单元测试、静态检查、服务器/本地真实运行环境检查和双向任务流转端到端验收；v1.5.1/v1.5.2 补充了测试会话清理、冷启动修复与延迟去重；v1.6.0 补充了运行中自动同步、空闲 live 服务器会话替换与 Unicode 增量归档修复；v1.7.0 补充了多会话同步队列；v1.8.0/v1.8.1 补充了会话显示稳定性与回合边界完整性优化；v1.9.0 补充了工作区级会话自动同步。**所有验收项通过，未发现阻塞性缺陷。**
 
-- 单元测试：**98 项通过**（`npm test`）。
+- 单元测试：**103 项通过**（`npm test`）。
 - 语法检查：`npm run check` 通过。
-- 服务器插件：`1.8.1`，`deepseekharness.service` active，MainPID `3468564`，`NRestarts=0`。
+- 服务器插件：`1.9.0`，`deepseekharness.service` active，MainPID `3468564`，`NRestarts=0`。
 - 本地插件：`include:video-generator-sync` enabled / active。
 - 任务流转：本地→服务器、服务器→本地、附件、产物、审批自动放行、重载接管、取消、重发信号均已实测。
 - 主同步会话与任务会话保持独立；任务会话不覆盖主会话。
@@ -23,7 +23,7 @@
 
 | 编号 | 验收项 | 用例 / 证据 | 结果 |
 |---|---|---|---|
-| A1 | 单元测试 | 98 项 `node --test` 全部通过 | 通过 |
+| A1 | 单元测试 | 103 项 `node --test` 全部通过 | 通过 |
 | A2 | 静态检查 | `npm run check` 通过 | 通过 |
 | B1 | 本地→服务器自动执行 | `task-smoke-20270101-001`，服务器会话 `session-59330f81-9c91-4305-a631-5454421de4d8`，状态 `done`，产物 `handoff-smoke/task-smoke-20270101-001.txt` | 通过 |
 | B2 | 本地 `/handoff send` | `task-send-smoke-001`，真实 SSH 推送，服务器会话 `session-26514fdc-ab93-41ed-ae51-2d7ffbdb59b4`，状态 `done` | 通过 |
@@ -179,6 +179,36 @@
 - 服务器插件 `1.8.1`，`sessionController=true agents=true`，active，MainPID `3468564`，`NRestarts=0`。
 - 单元测试 98 项通过；`npm run check` 通过。
 
+## v1.9.0 补充验收：Video Generator 工作区全部会话自动同步
+
+### 规则
+
+- `syncWorkspaceSessions: true` 时，自动发现 `localWorkspaceId` 工作区中所有未归档、非 subagent 的普通会话。
+- 新会话无需手动加 ID；显式 `additionalSessionIds` 仍作为例外保留。
+- 服务器保留策略保护目标工作区全部会话；手动清理拒绝删除目标工作区会话。
+- `from-server` 跳过服务器上不存在的会话和本地 live 会话。
+
+### 实现与修复
+
+- `resolveSyncSessionIds` 从 `workspaceRegistry` 动态读取会话；`installAutoSync` 通过 `getTargetIds` 动态监听新会话。
+- 修复新会话首次导入顺序：服务器目标文件尚不存在时先原子写入，再 `attachSession`；已有文件时才在 live 替换前预挂载，避免 `session persistence holds no such session`。
+- 本地与服务器 profile 均切换为 `syncWorkspaceSessions: true`，并移除原先手工维护的 `additionalSessionIds`。
+
+### 真实验收
+
+- 本地工作区当时有 3 个未归档会话：主目标、`session-63ed714f-...`、`session-ea30e1b8-...`；第三个会话从未手动加入 `additionalSessionIds`。
+- 服务器“视频制作”工作区自动出现全部 3 个会话：
+  - `session-fcd0e2db-bb3e-4092-bc79-f0600ad5c3a3`
+  - `session-63ed714f-0c9c-4763-9f21-f784a4560a83`
+  - `session-ea30e1b8-8352-4e13-9747-19e6f2b2be29`
+- 三个会话服务器文件均存在，header `cwd` 均为 `/var/lib/deepseekharness/视频制作`；事件前缀校验全部一致：
+  - 主会话：8204/8204；
+  - `session-63ed714f`：2333/2333；
+  - `session-ea30e1b8`：706/706。
+- 本地 3 个已归档测试会话在 22:29:38 完成清理删除，未进入同步队列。
+- 服务器插件 `1.9.0`，`sessionController=true agents=true`，active，MainPID `3468564`，`NRestarts=0`。
+- 单元测试 103 项通过；`npm run check` 通过。
+
 ## v1.8.0 补充验收：传送→显示的稳定性优化
 
 ### 根因
@@ -213,4 +243,4 @@
 
 ## 最终判定
 
-**通过。** v1.5.0 的任务流转、审批自动放行、附件/产物回传、重载接管、取消、重发幂等和保留策略均通过验收；v1.5.1/v1.5.2 的测试会话清理、冷启动修复与延迟去重通过验收；v1.6.0 的运行中同步、空闲 live 服务器会话替换与 Unicode 增量归档通过真实验收；v1.7.0 的多会话同步队列通过真实验收；v1.8.0/v1.8.1 的传送→显示稳定性与回合边界完整性通过真实验收；98 项单元测试与真实端到端测试通过。已记录的边界条件均有明确处理和操作方式，不构成阻塞问题。
+**通过。** v1.5.0 的任务流转、审批自动放行、附件/产物回传、重载接管、取消、重发幂等和保留策略均通过验收；v1.5.1/v1.5.2 的测试会话清理、冷启动修复与延迟去重通过验收；v1.6.0 的运行中同步、空闲 live 服务器会话替换与 Unicode 增量归档通过真实验收；v1.7.0 的多会话同步队列通过真实验收；v1.8.0/v1.8.1 的传送→显示稳定性与回合边界完整性通过真实验收；v1.9.0 的工作区级会话自动同步通过真实验收；103 项单元测试与真实端到端测试通过。已记录的边界条件均有明确处理和操作方式，不构成阻塞问题。

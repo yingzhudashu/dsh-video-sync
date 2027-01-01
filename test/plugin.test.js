@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { apply, name, inject, VERSION } from '../index.js';
+import { apply, name, inject, VERSION, resolveSyncSessionIds } from '../index.js';
 
 async function waitFor(check, timeoutMs = 2000) {
   const deadline = Date.now() + timeoutMs;
@@ -72,6 +72,35 @@ test('plugin manifest version matches the runtime version', () => {
   assert.deepEqual(inject, ['commands', 'connection', 'fs']);
 });
 
+test('workspace session discovery includes non-archived ordinary sessions', () => {
+  const workspace = {
+    id: 'workspace-test',
+    sessionIds: ['session-main', 'session-a', 'session-b', 'session-archived', 'session-sub'],
+    getSessionHeaders: () => [
+      { id: 'session-main' },
+      { id: 'session-a' },
+      { id: 'session-b' },
+      { id: 'session-archived' },
+      { id: 'session-sub', origin: 'subagent' },
+    ],
+  };
+  const registry = {
+    get: (id) => (id === 'workspace-test' ? workspace : undefined),
+    archivedSessionIds: ['session-archived'],
+  };
+  const ctx = { get: (key) => (key === 'workspaceRegistry' ? registry : undefined) };
+  const cfg = {
+    sessionId: 'session-main',
+    syncSessionIds: ['session-main'],
+    localWorkspaceId: 'workspace-test',
+    syncWorkspaceSessions: true,
+    syncArchivedWorkspaceSessions: false,
+  };
+  assert.deepEqual(resolveSyncSessionIds(ctx, cfg), ['session-main', 'session-a', 'session-b']);
+  assert.deepEqual(resolveSyncSessionIds(ctx, { ...cfg, syncArchivedWorkspaceSessions: true }), ['session-main', 'session-a', 'session-b', 'session-archived']);
+  assert.deepEqual(resolveSyncSessionIds(ctx, { ...cfg, syncWorkspaceSessions: false }), ['session-main']);
+});
+
 test('local mode registers the slash command and validates usage', async () => {
   const { ctx, commands, disposers } = makeCtx({ agents: { get: () => undefined } });
   try {
@@ -137,7 +166,7 @@ test('server mode registers the command and attaches a delivered session in-proc
     assert.deepEqual([...workspace.sessionIds].sort(), [sessionId, secondId].sort());
     const status = await command.handler({ rawInput: 'status', agent: {}, attachments: [] });
     assert.match(status.text, /attached: yes/);
-    assert.match(status.text, /plugin: @local\/video-generator-sync 1\.8\.1/);
+    assert.match(status.text, /plugin: @local\/video-generator-sync 1\.9\.0/);
     assert.match(status.text, new RegExp(secondId));
   } finally {
     for (const dispose of disposers.reverse()) dispose();
@@ -329,6 +358,66 @@ test('server treats a trailing session/end-seed marker as an unchanged snapshot'
     assert.equal(ack.ok, true);
     assert.equal(ack.unchanged, true);
     assert.equal(ack.replaced, undefined);
+  } finally {
+    for (const dispose of disposers.reverse()) dispose();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('server trigger imports a brand-new session before attaching', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-video-sync-newsession-'));
+  const sessionId = 'session-new';
+  const projectDir = '--project--';
+  const sessionDir = path.join(root, 'sessions', projectDir, sessionId);
+  fs.mkdirSync(sessionDir, { recursive: true });
+  const target = path.join(sessionDir, 'session.v4.jsonl.zstd');
+  const workspace = {
+    title: 'demo',
+    sessionIds: [],
+    async attachSession(id) {
+      if (!fs.existsSync(target)) throw new Error('session persistence holds no such session');
+      if (!this.sessionIds.includes(id)) this.sessionIds.push(id);
+    },
+  };
+  const registry = { get: (id) => (id === 'workspace-test' ? workspace : undefined) };
+  const { ctx, disposers } = makeCtx({ workspaceRegistry: registry });
+  const syncDir = path.join(root, '.dsh-sync');
+  fs.mkdirSync(syncDir, { recursive: true });
+  const trigger = path.join(syncDir, 'attach.json');
+  const ackFile = path.join(syncDir, 'attach-result.json');
+  try {
+    apply(ctx, {
+      mode: 'server',
+      serverRoot: root,
+      serverSessionRoot: path.join(root, 'sessions'),
+      serverSessionProjectDir: projectDir,
+      serverWorkspaceId: 'workspace-test',
+      sessionId,
+      pollMs: 20,
+      handoffEnabled: false,
+    });
+    const header = { type: 'session', version: 4, id: sessionId, createdAt: 1, cwd: root, isSeeded: false };
+    const turnEnd = { type: 'turn/end', seq: 0, time: 1, data: { turn: 1, reason: { kind: 'completed' } } };
+    const snapshot = Buffer.concat([sessionFrame(header), sessionFrame(turnEnd)]);
+    const nonce = 'nonce-new-session';
+    fs.writeFileSync(path.join(syncDir, `session-${nonce}.zstd`), snapshot);
+    fs.writeFileSync(trigger, JSON.stringify({
+      sessionId,
+      workspaceId: 'workspace-test',
+      nonce,
+      replaceSession: true,
+      localRunning: false,
+    }));
+    const ack = await waitFor(() => {
+      if (!fs.existsSync(ackFile)) return null;
+      const value = JSON.parse(fs.readFileSync(ackFile, 'utf8'));
+      return value.nonce === nonce ? value : null;
+    });
+    assert.equal(ack.ok, true);
+    assert.equal(ack.replaced, true);
+    assert.equal(fs.existsSync(target), true);
+    assert.ok(workspace.sessionIds.includes(sessionId));
+    assert.deepEqual(fs.readdirSync(sessionDir).filter((name) => name.startsWith('.session-sync-')), []);
   } finally {
     for (const dispose of disposers.reverse()) dispose();
     fs.rmSync(root, { recursive: true, force: true });

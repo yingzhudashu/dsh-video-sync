@@ -77,6 +77,41 @@ test('scanSessionFiles and collectRetentionSessions read the server layout', () 
   }
 });
 
+test('retention protects every session in the synced workspace', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-video-sync-retention-workspace-'));
+  try {
+    const sessionsRoot = path.join(root, 'sessions');
+    const dir = path.join(sessionsRoot, '--workspace--', 'session-workspace-old');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'session.v4.jsonl.zstd');
+    fs.writeFileSync(file, 'x');
+    const old = new Date(NOW - 90 * DAY);
+    fs.utimesSync(file, old, old);
+    const files = scanSessionFiles(sessionsRoot);
+    const registry = {
+      pinnedSessionIds: [],
+      archivedSessionIds: [],
+      list: () => [{
+        id: 'ws',
+        title: 'VideoGenerator',
+        sessionIds: ['session-workspace-old'],
+        getSessionHeaders: () => [{ id: 'session-workspace-old', origin: undefined }],
+      }],
+    };
+    const sessions = collectRetentionSessions({
+      registry,
+      agents: { get: () => undefined },
+      cfg: { sessionId: 'target', serverWorkspaceId: 'ws', syncWorkspaceSessions: true },
+      files,
+    });
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].target, true);
+    assert.deepEqual(selectRetentionCandidates(sessions, { sessionRetentionDays: 30, sessionRetentionKeep: 0 }, NOW), []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('runSessionRetention backs up and deletes only eligible old sessions', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-video-sync-retention-'));
   try {

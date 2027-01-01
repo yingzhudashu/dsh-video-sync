@@ -6,7 +6,7 @@ import path from 'node:path';
 import { installSessionCleanup } from '../lib/session-cleanup.js';
 import { writeJsonAtomic } from '../lib/handoff.js';
 
-function makeEnv({ live = [], pinned = [], syncSessionIds = null } = {}) {
+function makeEnv({ live = [], pinned = [], syncSessionIds = null, syncWorkspaceSessions = false, workspaceSessionIds = [] } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-session-cleanup-'));
   const stateRoot = path.join(root, 'state');
   const requests = path.join(root, '.dsh-sync', 'delete-session');
@@ -16,6 +16,9 @@ function makeEnv({ live = [], pinned = [], syncSessionIds = null } = {}) {
   const liveSet = new Set(live);
   const registry = {
     pinnedSessionIds: pinned,
+    get(id) {
+      return id === 'workspace-main' ? { sessionIds: workspaceSessionIds } : undefined;
+    },
     async deleteSession(sessionId) {
       deleted.push(sessionId);
       return [sessionId];
@@ -33,7 +36,12 @@ function makeEnv({ live = [], pinned = [], syncSessionIds = null } = {}) {
   };
   const cleanup = installSessionCleanup(
     ctx,
-    { sessionId: 'session-main', ...(syncSessionIds ? { syncSessionIds } : {}) },
+    {
+      sessionId: 'session-main',
+      serverWorkspaceId: 'workspace-main',
+      ...(syncSessionIds ? { syncSessionIds } : {}),
+      ...(syncWorkspaceSessions ? { syncWorkspaceSessions: true } : {}),
+    },
     root,
     stateRoot,
     registry,
@@ -100,6 +108,18 @@ test('additional configured sync sessions are refused', async () => {
     await env.cleanup.runOnce();
     assert.deepEqual(env.deleted, []);
     assert.match(readAck(env, 'second').error, /configured sync session/);
+  } finally {
+    env.cleanupAll();
+  }
+});
+
+test('sessions in the synced workspace are refused', async () => {
+  const env = makeEnv({ syncWorkspaceSessions: true, workspaceSessionIds: ['session-workspace'] });
+  try {
+    addRequest(env, 'workspace', { sessionId: 'session-workspace' });
+    await env.cleanup.runOnce();
+    assert.deepEqual(env.deleted, []);
+    assert.match(readAck(env, 'workspace').error, /synced workspace/);
   } finally {
     env.cleanupAll();
   }

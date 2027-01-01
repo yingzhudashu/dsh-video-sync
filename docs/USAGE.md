@@ -92,6 +92,8 @@ C:\Users\<you>\Documents\dsh-video-sync
     sessionId: session-...
     additionalSessionIds:
       - session-...
+    syncWorkspaceSessions: true
+    syncArchivedWorkspaceSessions: false
     localWorkspaceId: ...
     serverWorkspaceId: ...
     incremental: true
@@ -121,6 +123,8 @@ C:\Users\<you>\Documents\dsh-video-sync
 | `serverRoot` / `serverCwd` | 服务器工作区路径和会话 header 的 `cwd` |
 | `sessionId` | 要同步的 DSH 会话 ID |
 | `additionalSessionIds` | 额外要加入同步队列的会话 ID 列表；主 `sessionId` 始终在队列中 |
+| `syncWorkspaceSessions` | 为 `true` 时自动把配置工作区下所有未归档普通会话加入同步队列；新会话无需手动加 ID |
+| `syncArchivedWorkspaceSessions` | 是否也同步工作区中已归档会话，默认 `false`；归档测试会话通常不应同步 |
 | `localWorkspaceId` / `serverWorkspaceId` | 本地/服务器工作区 ID |
 | `serverSessionRoot` | 服务器 DSH 会话根目录 |
 | `serverSessionProjectDir` | 服务器 DSH 为工作区路径编码出的 session 子目录 |
@@ -238,23 +242,34 @@ C:\Users\<you>\Documents\dsh-video-sync
 
 `/video-sync status` 会显示 `auto sync: enabled/disabled`、配置会话数量、running/syncing 状态、上次成功时间和上次错误。
 
-## 把新会话加入同步队列（v1.7.0）
+## Video Generator 工作区所有会话自动同步（v1.9.0）
 
-工作区文件本来就是共享同步的；新会话需要加入的是**会话历史快照队列**。v1.7.0 支持一个主会话加多个额外会话：
+工作区文件本来就是共享同步的；会话历史快照现在可以按工作区自动加入队列。在本地和服务器 profile 的 `video-generator-sync` 配置中开启：
 
-1. 找到新会话的 ID。本地会话文件位于 `C:\Users\16785\.dsh\sessions\<workspace>\<sessionId>\`，目录名就是 `session-...`。
-2. 在本地 profile 的 `video-generator-sync` 配置里加入：
+```yaml
+syncWorkspaceSessions: true
+syncArchivedWorkspaceSessions: false
+```
+
+规则：
+
+- 自动发现 `localWorkspaceId` 对应工作区中所有**未归档、非 subagent** 的普通会话；
+- 新会话创建后无需手动加 ID，下一次自动同步/手动 `to-server` 就会上传并挂载到服务器工作区；
+- 已归档会话默认不同步；`syncArchivedWorkspaceSessions: true` 可包含它们；
+- `additionalSessionIds` 仍保留，用于显式加入不属于该工作区的特殊会话；
+- 服务器保留策略和手动清理控制会保护目标工作区中的所有会话（以及显式同步会话）；
+- `from-server` 会跳过服务器上不存在的会话和本地 live 会话。
+
+同步顺序：每轮先同步一次共享文件，再按主 `sessionId`、显式额外会话、工作区发现的顺序逐个上传会话快照；服务器逐个替换并挂载。某个服务器会话正在运行时只延后它自己的快照，其他会话和文件继续同步。
+
+如果需要手动指定（例如会话不在目标工作区）：
 
 ```yaml
 additionalSessionIds:
   - session-63ed714f-0c9c-4763-9f21-f784a4560a83
 ```
 
-3. 在服务器 profile 的同一插件配置里也加入同一个 `additionalSessionIds`，这样服务器重启后也会自动挂载，并且保留/清理策略会保护它。
-4. 重载插件（Plugins 里禁用再启用 `include:video-generator-sync`），启动 5 秒补同步会把新会话上传并挂载到服务器工作区。
-5. 用 `/video-sync status` 检查 `configured sessions` 数量；服务器工作区应出现该会话。
-
-同步顺序：每轮先同步一次共享文件，再按 `sessionId`、`additionalSessionIds` 的顺序逐个上传会话快照；服务器逐个替换并挂载。某个服务器会话正在运行时只延后它自己的快照，其他会话和文件继续同步。保留策略和手动清理都会拒绝删除任何已配置的同步会话。
+修改配置后重载插件（Plugins 里禁用再启用 `include:video-generator-sync`），启动 5 秒补同步会把新会话上传并挂载；`/video-sync status` 会显示 `workspace session discovery: enabled` 和当前发现到的会话数量。
 
 ## 任务流转（Handoff）
 
@@ -443,7 +458,7 @@ GitHub Actions 会在 Node.js 24 上运行相同测试。
   - 会话 header 的 `cwd` 正确映射回本地；
   - live 目标会话会被拒绝覆盖；
 - 排除的配音/模型/试听目录、`output/`、`tmp/archive/` 均未出现在服务器同步目录。
-- 自动同步单元测试覆盖：running/idle 触发、running 时 flush、`autoSyncWhileRunning: false`、多会话目标、session flush 防抖、启动补同步、同步中 follow-up、15 分钟定时兜底、并发/跳过结果、dispose 清理。
+- 自动同步单元测试覆盖：running/idle 触发、running 时 flush、`autoSyncWhileRunning: false`、多会话目标、工作区会话动态发现、session flush 防抖、启动补同步、同步中 follow-up、15 分钟定时兜底、并发/跳过结果、dispose 清理。
 - 会话快照测试覆盖：不完整尾帧丢弃、空闲 live agent 释放、运行中 agent 不打断、非 ASCII/含空格文件名的增量归档。
 - 任务流转单元测试覆盖：默认自动执行、发送前审批、缺少审批 blocked、审批后不限制工具、任务会话创建与提示词投递、结果回退、产物缺失降级、超时取消、lease/重试/幂等、拉取信号领取/ack/过期、handoff 保留清理。
 - 任务流转单元测试还覆盖：agent 作用域/global prepend 审批监听、插件重载后接管运行中任务、`/handoff cancel` 和取消控制文件。
