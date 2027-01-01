@@ -376,6 +376,7 @@ async function syncToServer(ctx, cfg) {
           source: 'local',
           time: new Date().toISOString(),
           replaceSession: true,
+          localRunning: Boolean(localAgent),
         });
         execFileSync('ssh', [cfg.server, `sudo -n tee ${shellQuote(`${triggerPath}.tmp`)} >/dev/null && sudo -n mv -f ${shellQuote(`${triggerPath}.tmp`)} ${shellQuote(triggerPath)}`], { input: payload, encoding: 'utf8' });
         const ack = await waitForAck(cfg.server, ackPath, sessionNonce);
@@ -387,8 +388,16 @@ async function syncToServer(ctx, cfg) {
         if (ack.deferred === true) {
           anyDeferred = true;
           sessionLines.push(`Session ${sessionId}: snapshot deferred (${ack.reason || 'server session is busy'})`);
+        } else if (ack.unchanged === true) {
+          sessionLines.push(`Session ${sessionId}: unchanged (server snapshot already current)`);
         } else {
-          sessionLines.push(`Session ${sessionId}: ${ack.replaced ? 'snapshot replaced and attached' : 'attached'}`);
+          let line = `Session ${sessionId}: ${ack.replaced ? 'snapshot replaced and attached' : 'attached'}`;
+          if (ack.replaced && ack.resumed === true) line += ' (live session resumed)';
+          if (ack.replaced && ack.resumed === false) {
+            line += ` (live resume warning: ${ack.resumeError || 'unknown'})`;
+            log('server session resume warning', sessionId, ack.resumeError || 'unknown');
+          }
+          sessionLines.push(line);
         }
       } catch (error) {
         const message = String(error?.message || error);
@@ -471,7 +480,14 @@ async function syncFromServer(ctx, cfg) {
         pathMappings: pathMappingsFor(cfg, 'from-server'),
       });
       if (fs.existsSync(target)) fs.copyFileSync(target, `${target}.bak`);
-      fs.copyFileSync(localRemapped, target);
+      const tempTarget = `${target}.sync-${stamp}.tmp`;
+      fs.copyFileSync(localRemapped, tempTarget);
+      try {
+        fs.renameSync(tempTarget, target);
+      } catch (error) {
+        try { fs.rmSync(tempTarget, { force: true }); } catch {}
+        throw error;
+      }
       const registry = ctx.get?.('workspaceRegistry');
       const ws = registry?.get?.(cfg.localWorkspaceId);
       if (ws) {
@@ -1489,6 +1505,7 @@ function attachWithRetry(registry, workspaceId, sessionId) {
 function applyServer(ctx, cfg) {
   const registry = ctx.get?.('workspaceRegistry');
   if (!registry) throw new Error('workspaceRegistry service is unavailable on this server profile');
+  log('server plugin active', VERSION, 'sessionController=' + Boolean(ctx.get?.('sessionController')), 'agents=' + Boolean(ctx.get?.('agents')));
   installSessionRetention(ctx, cfg, registry, log);
   let handoff = null;
   try {
@@ -1501,6 +1518,7 @@ function applyServer(ctx, cfg) {
   const ackPath = path.posix.join(cfg.serverRoot, '.dsh-sync', 'attach-result.json');
   try { fs.mkdirSync(path.dirname(triggerPath), { recursive: true }); } catch {}
   let busy = false;
+  const liveReplaceAt = new Map();
   async function processTrigger() {
     if (busy || !fs.existsSync(triggerPath)) return;
     busy = true;
@@ -1515,15 +1533,30 @@ function applyServer(ctx, cfg) {
     const workspaceId = payload.workspaceId || cfg.serverWorkspaceId;
     const ack = { ok: false, nonce: payload.nonce, sessionId, workspaceId, time: new Date().toISOString() };
     let stagedSession = null;
+    let tempTarget = null;
     try {
       if (payload.replaceSession === true) {
         const nonce = String(payload.nonce || '');
         if (!/^[A-Za-z0-9-]+$/.test(nonce)) throw new Error('invalid sync nonce');
         stagedSession = path.posix.join(cfg.serverRoot, '.dsh-sync', `session-${nonce}.zstd`);
         if (!fs.existsSync(stagedSession)) throw new Error('staged session snapshot is missing');
+        const target = remoteSessionFile(cfg, sessionId);
+        let unchanged = false;
+        if (fs.existsSync(target)) {
+          const [stagedHash, targetHash] = await Promise.all([sha256File(stagedSession), sha256File(target)]);
+          unchanged = stagedHash === targetHash;
+        }
         const agents = ctx.get?.('agents');
         const live = agents?.get?.(sessionId);
-        if (live && live.status === 'running') {
+        const workspace = registry.get(workspaceId);
+        const attached = Boolean(workspace?.sessionIds?.includes(sessionId));
+        if (unchanged) {
+          if (!attached) await attachWithRetry(registry, workspaceId, sessionId);
+          ack.ok = true;
+          ack.unchanged = true;
+          ack.attached = true;
+          ack.message = 'session snapshot unchanged; no live replacement performed';
+        } else if (live && live.status === 'running') {
           ack.ok = true;
           ack.deferred = true;
           ack.attached = false;
@@ -1533,24 +1566,89 @@ function applyServer(ctx, cfg) {
           ack.deferred = true;
           ack.attached = false;
           ack.reason = 'live server session replacement is disabled';
+        } else if (live && payload.localRunning === true && cfg.liveSessionMinReplaceIntervalMs > 0
+          && Date.now() - (liveReplaceAt.get(sessionId) ?? 0) < cfg.liveSessionMinReplaceIntervalMs) {
+          const remaining = Math.ceil((cfg.liveSessionMinReplaceIntervalMs - (Date.now() - (liveReplaceAt.get(sessionId) ?? 0))) / 1000);
+          ack.ok = true;
+          ack.deferred = true;
+          ack.attached = false;
+          ack.reason = `live session refresh throttled; files synced, snapshot retry in ~${remaining}s`;
         } else {
-          if (live) {
-            const released = await disposeIdleAgent(ctx, sessionId, { timeoutMs: 5000 });
-            if (!released.disposed) {
-              const labels = released.labels?.length ? ` (available: ${released.labels.join(', ')})` : '';
-              throw new Error(`could not release live server session: ${released.error || released.status}${labels}`);
+          // Keep workspace membership present before any live-agent release so
+          // the session never disappears from the workspace while it is swapped.
+          if (!attached) await attachWithRetry(registry, workspaceId, sessionId);
+          const targetDir = path.dirname(target);
+          fs.mkdirSync(targetDir, { recursive: true });
+          // Prepare the new file beside the target first, then rename it into
+          // place. Readers therefore see either the old or the new complete
+          // session, never a truncated in-place copy.
+          tempTarget = path.join(targetDir, `.session-sync-${nonce}.tmp`);
+          fs.copyFileSync(stagedSession, tempTarget);
+          try { fs.chmodSync(tempTarget, 0o600); } catch {}
+          let wasLive = false;
+          let disposedLive = false;
+          try {
+            if (live) {
+              const released = await disposeIdleAgent(ctx, sessionId, { timeoutMs: 5000 });
+              if (!released.disposed) {
+                const labels = released.labels?.length ? ` (available: ${released.labels.join(', ')})` : '';
+                throw new Error(`could not release live server session: ${released.error || released.status}${labels}`);
+              }
+              disposedLive = true;
+              wasLive = true;
+              log('server session released for snapshot replacement', sessionId);
             }
-            log('server session released for snapshot replacement', sessionId);
+            fs.renameSync(tempTarget, target);
+            tempTarget = null;
+            await attachWithRetry(registry, workspaceId, sessionId);
+          } catch (error) {
+            if (disposedLive) {
+              try {
+                const controller = ctx.get?.('sessionController');
+                if (controller?.resolveAgent) await controller.resolveAgent(sessionId);
+              } catch (resumeError) {
+                log('server session restore after failed replace failed', sessionId, String(resumeError?.message || resumeError));
+              }
+            }
+            throw error;
           }
-          const target = remoteSessionFile(cfg, sessionId);
-          fs.mkdirSync(path.dirname(target), { recursive: true });
-          fs.copyFileSync(stagedSession, target);
-          try { fs.chmodSync(target, 0o600); } catch {}
-          await attachWithRetry(registry, workspaceId, sessionId);
           ack.ok = true;
           ack.attached = true;
           ack.replaced = true;
           ack.message = 'session snapshot replaced and attached';
+          if (wasLive) liveReplaceAt.set(sessionId, Date.now());
+          if (wasLive) {
+            try {
+              const controller = ctx.get?.('sessionController');
+              if (!controller?.resolveAgent) {
+                ack.resumed = false;
+                ack.resumeError = 'sessionController.resolveAgent is unavailable';
+                log('server session resume unavailable', sessionId);
+              } else {
+                const resumed = await controller.resolveAgent(sessionId);
+                const liveNow = ctx.get?.('agents')?.get?.(sessionId);
+                if (resumed?.error && !liveNow) {
+                  ack.resumed = false;
+                  ack.resumeError = String(resumed.error?.message || resumed.error);
+                  log('server session resume after replace failed', sessionId, ack.resumeError);
+                } else {
+                  ack.resumed = true;
+                  log('server session resumed after snapshot replacement', sessionId);
+                }
+              }
+            } catch (error) {
+              const liveNow = ctx.get?.('agents')?.get?.(sessionId);
+              if (liveNow) {
+                ack.resumed = true;
+                log('server session resumed after snapshot replacement', sessionId);
+              } else {
+                ack.resumed = false;
+                ack.resumeError = String(error?.message || error);
+                log('server session resume after replace failed', sessionId, ack.resumeError);
+              }
+            }
+            if (wasLive && ack.resumed === false) liveReplaceAt.delete(sessionId);
+          }
         }
       } else {
         await attachWithRetry(registry, workspaceId, sessionId);
@@ -1560,6 +1658,9 @@ function applyServer(ctx, cfg) {
     } catch (error) {
       ack.error = String(error?.message || error);
     } finally {
+      if (tempTarget) {
+        try { fs.rmSync(tempTarget, { force: true }); } catch {}
+      }
       if (stagedSession) {
         try { fs.rmSync(stagedSession, { force: true }); } catch {}
       }

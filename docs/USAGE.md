@@ -134,6 +134,7 @@ C:\Users\<you>\Documents\dsh-video-sync
 | `autoSyncMinIntervalMs` | 两次自动尝试的最小间隔，默认 30000 |
 | `autoSyncIntervalMinutes` | 定时兜底间隔（分钟），默认 15；0 关闭定时器 |
 | `autoSyncDeferredRetryMs` | 会话快照被服务器延后时的重试间隔，默认 60000 |
+| `liveSessionMinReplaceIntervalMs` | 本地会话 running 时，服务器 live 会话最多多久替换一次，默认 120000（2 分钟）；本地回合结束后立即刷新 |
 | `replaceLiveServerSession` | 是否允许释放空闲的 live 服务器会话并替换快照，默认 `true`；正在运行的服务器会话始终不打断 |
 | `logToFile` | 是否把插件日志追加到 `<root>/.dsh-sync/plugin.log`，默认 `false` |
 | `sessionRetentionEnabled` | 是否启用服务器会话保留；默认 false，服务器 profile 已开启 |
@@ -204,6 +205,7 @@ C:\Users\<you>\Documents\dsh-video-sync
     autoSyncMinIntervalMs: 30000
     autoSyncIntervalMinutes: 15
     autoSyncDeferredRetryMs: 60000
+    liveSessionMinReplaceIntervalMs: 120000
     replaceLiveServerSession: true
 ```
 
@@ -218,7 +220,9 @@ C:\Users\<you>\Documents\dsh-video-sync
 
 - 读取本地会话前先调用 `sessionPersistence.flush()` 等待持久化屏障；
 - 并发追加可能让最后一个 zstd frame 不完整，插件只丢弃这个尾部不完整 frame，之前的已完成轮次照常同步；
-- 服务器端目标会话 live 且 idle 时，插件释放旧 agent、替换会话文件并重新挂载；
+- 服务器端目标会话 live 且 idle 时，插件先确保工作区成员存在，再释放旧 agent、用“同目录临时文件 + 原子 rename”替换会话文件、重新挂载，并立即恢复 live agent；
+- 服务器会先比较暂存快照与当前会话的 SHA-256；相同则返回 `unchanged`，不释放、不替换、不重挂；
+- 本地会话 running 时，服务器 live 会话的替换按 `liveSessionMinReplaceIntervalMs`（默认 2 分钟）节流，文件仍每轮同步；本地回合结束后立即刷新；
 - 服务器端目标会话正在运行时不打断：文件照常同步，会话快照延后，并在 `autoSyncDeferredRetryMs` 后重试。
 
 保护：
@@ -360,11 +364,17 @@ DSH 会把 Markdown 链接、图片和 `present` 交付文件记录为绝对路�
 
 DSH 会把已经打开的服务器会话保留在内存中并持有 `session.lock`。v1.6.0 起，本地 `to-server` 不再因为服务器会话 live 而拒绝同步：
 
-- 服务器端目标会话 **live 且 idle**：服务器插件通过该会话的 Cordis lifecycle effect 释放旧 agent，替换为最新会话文件，再重新挂载；不需要重启服务器 DSH；
+- 服务器端目标会话 **live 且 idle**：服务器插件先确保工作区成员存在，再通过该会话的 Cordis lifecycle effect 释放旧 agent，用“同目录临时文件 + 原子 rename”替换会话文件，重新挂载并立即恢复 live agent；不需要重启服务器 DSH；
+- 服务器先比较快照 SHA-256，内容未变时直接返回 `unchanged`，不释放、不替换、不重挂；
+- 本地会话 running 时，live 服务器会话的替换按 `liveSessionMinReplaceIntervalMs`（默认 2 分钟）节流；文件仍持续同步，本地回合结束后立即刷新；
 - 服务器端目标会话 **正在运行**：文件继续同步，会话快照延后，避免打断服务器上的执行；后续同步会自动重试；
 - 替换后服务器页面如果仍显示旧内存历史，刷新页面即可看到新快照。
 
 `replaceLiveServerSession: false` 可以关闭“释放空闲 live 会话并替换快照”的行为；正在运行的服务器会话在任何配置下都不会被打断。
+
+### 页面上的会话短暂消失或闪烁
+
+v1.8.0 已针对该问题做了四层保护：内容未变不替换、原子替换避免读到半截文件、替换前保持工作区成员、替换后立即恢复 live 会话。默认情况下，本地 running 期间 live 服务器会话最多每 2 分钟替换一次，文件仍约每 30 秒同步。如果仍观察到明显闪烁，检查服务器日志中的 `server session released` / `server session resumed` 配对；可以通过调大 `liveSessionMinReplaceIntervalMs` 进一步降低 live 会话替换频率，或在不需要服务器实时会话历史时设为 `replaceLiveServerSession: false`（文件仍同步）。
 
 ## 视频预览
 

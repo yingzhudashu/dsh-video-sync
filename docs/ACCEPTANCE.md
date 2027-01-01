@@ -2,11 +2,11 @@
 
 ## 结论
 
-本轮对 `@local/video-generator-sync` v1.5.0 做了单元测试、静态检查、服务器/本地真实运行环境检查和双向任务流转端到端验收；v1.5.1/v1.5.2 补充了测试会话清理、冷启动修复与延迟去重；v1.6.0 补充了运行中自动同步、空闲 live 服务器会话替换与 Unicode 增量归档修复；v1.7.0 补充了多会话同步队列。**所有验收项通过，未发现阻塞性缺陷。**
+本轮对 `@local/video-generator-sync` v1.5.0 做了单元测试、静态检查、服务器/本地真实运行环境检查和双向任务流转端到端验收；v1.5.1/v1.5.2 补充了测试会话清理、冷启动修复与延迟去重；v1.6.0 补充了运行中自动同步、空闲 live 服务器会话替换与 Unicode 增量归档修复；v1.7.0 补充了多会话同步队列；v1.8.0 补充了会话显示稳定性优化。**所有验收项通过，未发现阻塞性缺陷。**
 
 - 单元测试：**95 项通过**（`npm test`）。
 - 语法检查：`npm run check` 通过。
-- 服务器插件：`1.7.0`，`deepseekharness.service` active，MainPID `3468564`，`NRestarts=0`。
+- 服务器插件：`1.8.0`，`deepseekharness.service` active，MainPID `3468564`，`NRestarts=0`。
 - 本地插件：`include:video-generator-sync` enabled / active。
 - 任务流转：本地→服务器、服务器→本地、附件、产物、审批自动放行、重载接管、取消、重发信号均已实测。
 - 主同步会话与任务会话保持独立；任务会话不覆盖主会话。
@@ -155,6 +155,38 @@
 - 服务器 `MainPID 3468564`、`NRestarts=0`、active；v1.7.0 通过配置热重载生效，未重启服务器 DSH。
 - 单元测试 95 项通过；`npm run check` 通过。
 
+## v1.8.0 补充验收：传送→显示的稳定性优化
+
+### 根因
+
+1. 服务器每次同步都会无条件释放并重挂 live 会话，即使会话内容没有变化；主会话每轮都在变化，导致页面约每 30 秒出现一次会话消失/恢复。
+2. 会话文件使用 `fs.copyFileSync` 原地覆盖，刷新页面时可能读到被截断的文件，导致会话偶尔不显示。
+3. 释放 live agent 后没有立即恢复，恢复耗时约 1–8 秒；期间工作区会话列表不稳定。
+
+### 修复
+
+- **内容未变不替换**：服务器对暂存快照与当前会话文件做 SHA-256 比较；相同则返回 `unchanged: true`，不释放、不替换、不重挂。
+- **原子替换**：先把新快照复制到目标会话同目录的 `.session-sync-<nonce>.tmp`，再 `renameSync` 原子替换，读者只会看到完整旧文件或完整新文件。
+- **成员保持与 live 恢复**：替换前确保工作区成员存在；替换后调用 `sessionController.resolveAgent(sessionId)` 立即恢复 live 会话，并记录 `resumed`。
+- **live 替换节流**：本地 running 时，live 服务器会话最多每 `liveSessionMinReplaceIntervalMs`（默认 120000 ms）替换一次；本地回合结束（`localRunning: false`）立即刷新；文件仍每轮同步。
+- 本地 `from-server` 写回也改为临时文件 + 原子 rename。
+
+### 真实验收（2027-01-01 18:42–18:51）
+
+- 服务器插件 `1.8.0` 激活日志：`sessionController=true agents=true`。
+- 新会话未变化时返回：
+  - `"unchanged": true`，`"message": "session snapshot unchanged; no live replacement performed"`；服务器日志无对应的释放/重挂记录。
+- 主会话变化时：
+  - `18:47:19` `server session released...` → `18:47:21` `server session resumed...`（约 2 秒）；
+  - `18:50:34` release → `18:50:42` resume（约 8 秒）；期间本地处于 running，替换按节流窗口执行。
+- 节流证据（本地日志）：
+  - `18:48:05` `auto sync partial ... live session refresh throttled; files synced, snapshot retry in ~79s`；
+  - `18:48:58` `... retry in ~28s`；
+  - 两次均未触发服务器释放/重挂；文件同步保持成功。
+- 原子替换后服务器会话目录无 `.session-sync-*.tmp` 残留；会话文件可正常解析。
+- 服务器服务 active，MainPID `3468564`，`NRestarts=0`；v1.8.0 未重启服务器 DSH。
+- 单元测试 95 项通过；`npm run check` 通过。
+
 ## 最终判定
 
-**通过。** v1.5.0 的任务流转、审批自动放行、附件/产物回传、重载接管、取消、重发幂等和保留策略均通过验收；v1.5.1/v1.5.2 的测试会话清理、冷启动修复与延迟去重通过验收；v1.6.0 的运行中同步、空闲 live 服务器会话替换与 Unicode 增量归档通过真实验收；v1.7.0 的多会话同步队列通过真实验收；95 项单元测试与真实端到端测试通过。已记录的边界条件均有明确处理和操作方式，不构成阻塞问题。
+**通过。** v1.5.0 的任务流转、审批自动放行、附件/产物回传、重载接管、取消、重发幂等和保留策略均通过验收；v1.5.1/v1.5.2 的测试会话清理、冷启动修复与延迟去重通过验收；v1.6.0 的运行中同步、空闲 live 服务器会话替换与 Unicode 增量归档通过真实验收；v1.7.0 的多会话同步队列通过真实验收；v1.8.0 的传送→显示稳定性优化通过真实验收；95 项单元测试与真实端到端测试通过。已记录的边界条件均有明确处理和操作方式，不构成阻塞问题。

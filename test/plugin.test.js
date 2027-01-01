@@ -130,7 +130,7 @@ test('server mode registers the command and attaches a delivered session in-proc
     assert.deepEqual([...workspace.sessionIds].sort(), [sessionId, secondId].sort());
     const status = await command.handler({ rawInput: 'status', agent: {}, attachments: [] });
     assert.match(status.text, /attached: yes/);
-    assert.match(status.text, /plugin: @local\/video-generator-sync 1\.7\.0/);
+    assert.match(status.text, /plugin: @local\/video-generator-sync 1\.8\.0/);
     assert.match(status.text, new RegExp(secondId));
   } finally {
     for (const dispose of disposers.reverse()) dispose();
@@ -155,24 +155,34 @@ test('server trigger replaces an idle live session and defers while it is runnin
   const effectMeta = Symbol.for('cordis.effect');
   let live = true;
   let status = 'idle';
-  const disposer = async () => { live = false; };
+  let disposeCalls = 0;
+  const resolveCalls = [];
+  const disposer = async () => { disposeCalls += 1; live = false; };
   disposer[effectMeta] = { label: `agentLoop.lifecycle(${sessionId})`, children: [] };
   const agents = {
     ctx: { fiber: { _disposables: [disposer], parent: null } },
     get: (id) => (id === sessionId && live ? { id, status } : undefined),
   };
-  const { ctx, disposers } = makeCtx({ workspaceRegistry: registry, agents });
+  const sessionController = {
+    async resolveAgent(id) {
+      resolveCalls.push(id);
+      live = true;
+      return { agent: { id } };
+    },
+  };
+  const { ctx, disposers } = makeCtx({ workspaceRegistry: registry, agents, sessionController });
   const syncDir = path.join(root, '.dsh-sync');
   fs.mkdirSync(syncDir, { recursive: true });
   const trigger = path.join(syncDir, 'attach.json');
   const ackFile = path.join(syncDir, 'attach-result.json');
-  const writeTrigger = (nonce) => {
-    fs.writeFileSync(path.join(syncDir, `session-${nonce}.zstd`), `snapshot-${nonce}`);
+  const writeTrigger = (nonce, content = `snapshot-${nonce}`, extra = {}) => {
+    fs.writeFileSync(path.join(syncDir, `session-${nonce}.zstd`), content);
     fs.writeFileSync(trigger, JSON.stringify({
       sessionId,
       workspaceId: 'workspace-test',
       nonce,
       replaceSession: true,
+      ...extra,
     }));
   };
   try {
@@ -195,11 +205,54 @@ test('server trigger replaces an idle live session and defers while it is runnin
     });
     assert.equal(idleAck.ok, true);
     assert.equal(idleAck.replaced, true);
+    assert.equal(idleAck.resumed, true);
     assert.equal(fs.readFileSync(target, 'utf8'), 'snapshot-nonce-idle');
-    assert.equal(live, false);
+    assert.equal(live, true);
+    assert.equal(disposeCalls, 1);
+    assert.deepEqual(resolveCalls, [sessionId]);
+    assert.deepEqual(fs.readdirSync(sessionDir).filter((name) => name.startsWith('.session-sync-')), []);
     assert.equal(fs.existsSync(path.join(syncDir, 'session-nonce-idle.zstd')), false);
     assert.ok(workspace.sessionIds.includes(sessionId));
 
+    await waitFor(() => !fs.existsSync(trigger));
+    writeTrigger('nonce-unchanged', 'snapshot-nonce-idle');
+    const unchangedAck = await waitFor(() => {
+      const ack = JSON.parse(fs.readFileSync(ackFile, 'utf8'));
+      return ack.nonce === 'nonce-unchanged' ? ack : null;
+    });
+    assert.equal(unchangedAck.ok, true);
+    assert.equal(unchangedAck.unchanged, true);
+    assert.equal(unchangedAck.replaced, undefined);
+    assert.equal(live, true);
+    assert.equal(disposeCalls, 1);
+    assert.deepEqual(resolveCalls, [sessionId]);
+
+    await waitFor(() => !fs.existsSync(trigger));
+    writeTrigger('nonce-throttled', 'snapshot-nonce-throttled', { localRunning: true });
+    const throttledAck = await waitFor(() => {
+      const ack = JSON.parse(fs.readFileSync(ackFile, 'utf8'));
+      return ack.nonce === 'nonce-throttled' ? ack : null;
+    });
+    assert.equal(throttledAck.ok, true);
+    assert.equal(throttledAck.deferred, true);
+    assert.match(throttledAck.reason, /throttled/);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'snapshot-nonce-idle');
+    assert.equal(live, true);
+    assert.equal(disposeCalls, 1);
+
+    await waitFor(() => !fs.existsSync(trigger));
+    writeTrigger('nonce-idle-2', 'snapshot-nonce-idle-2', { localRunning: false });
+    const idleAgainAck = await waitFor(() => {
+      const ack = JSON.parse(fs.readFileSync(ackFile, 'utf8'));
+      return ack.nonce === 'nonce-idle-2' ? ack : null;
+    });
+    assert.equal(idleAgainAck.ok, true);
+    assert.equal(idleAgainAck.replaced, true);
+    assert.equal(idleAgainAck.resumed, true);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'snapshot-nonce-idle-2');
+    assert.equal(disposeCalls, 2);
+
+    await waitFor(() => !fs.existsSync(trigger));
     live = true;
     status = 'running';
     writeTrigger('nonce-running');
@@ -210,8 +263,9 @@ test('server trigger replaces an idle live session and defers while it is runnin
     assert.equal(runningAck.ok, true);
     assert.equal(runningAck.deferred, true);
     assert.match(runningAck.reason, /running/);
-    assert.equal(fs.readFileSync(target, 'utf8'), 'snapshot-nonce-idle');
+    assert.equal(fs.readFileSync(target, 'utf8'), 'snapshot-nonce-idle-2');
     assert.equal(live, true);
+    assert.equal(disposeCalls, 2);
   } finally {
     for (const dispose of disposers.reverse()) dispose();
     fs.rmSync(root, { recursive: true, force: true });
