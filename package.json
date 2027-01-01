@@ -1,6 +1,6 @@
 {
   "name": "@local/video-generator-sync",
-  "version": "1.8.0",
+  "version": "1.8.1",
   "private": true,
   "type": "module",
   "description": "Synchronize the VideoGenerator workspace and its DSH session, and hand off tasks, results and artifacts between the local desktop and the server without restarting the DSH process.",

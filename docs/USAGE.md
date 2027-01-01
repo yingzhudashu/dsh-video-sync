@@ -220,8 +220,9 @@ C:\Users\<you>\Documents\dsh-video-sync
 
 - 读取本地会话前先调用 `sessionPersistence.flush()` 等待持久化屏障；
 - 并发追加可能让最后一个 zstd frame 不完整，插件只丢弃这个尾部不完整 frame，之前的已完成轮次照常同步；
+- live 快照会裁剪到最后一个已完成回合（`turn/end`）：本地回合运行期间服务器快照保持不变，不会因为当前轮次的中间状态反复替换；回合结束后下一次同步才加入这个完整回合；
 - 服务器端目标会话 live 且 idle 时，插件先确保工作区成员存在，再释放旧 agent、用“同目录临时文件 + 原子 rename”替换会话文件、重新挂载，并立即恢复 live agent；
-- 服务器会先比较暂存快照与当前会话的 SHA-256；相同则返回 `unchanged`，不释放、不替换、不重挂；
+- 服务器会比较暂存快照与当前会话；相同（忽略恢复时追加的尾部 `session/end-seed` 标记）则返回 `unchanged`，不释放、不替换、不重挂；
 - 本地会话 running 时，服务器 live 会话的替换按 `liveSessionMinReplaceIntervalMs`（默认 2 分钟）节流，文件仍每轮同步；本地回合结束后立即刷新；
 - 服务器端目标会话正在运行时不打断：文件照常同步，会话快照延后，并在 `autoSyncDeferredRetryMs` 后重试。
 
@@ -374,7 +375,7 @@ DSH 会把已经打开的服务器会话保留在内存中并持有 `session.loc
 
 ### 页面上的会话短暂消失或闪烁
 
-v1.8.0 已针对该问题做了四层保护：内容未变不替换、原子替换避免读到半截文件、替换前保持工作区成员、替换后立即恢复 live 会话。默认情况下，本地 running 期间 live 服务器会话最多每 2 分钟替换一次，文件仍约每 30 秒同步。如果仍观察到明显闪烁，检查服务器日志中的 `server session released` / `server session resumed` 配对；可以通过调大 `liveSessionMinReplaceIntervalMs` 进一步降低 live 会话替换频率，或在不需要服务器实时会话历史时设为 `replaceLiveServerSession: false`（文件仍同步）。
+v1.8.0/v1.8.1 已针对该问题做了多层保护：live 快照裁剪到最后一个已完成回合、内容未变不替换（忽略尾部 `session/end-seed`）、原子替换避免读到半截文件、替换前保持工作区成员、替换后立即恢复 live 会话。本地 running 期间服务器快照通常保持不变，不会反复释放/重挂；如果已完成回合快速变化，live 替换仍按 `liveSessionMinReplaceIntervalMs`（默认 2 分钟）节流，文件始终约每 30 秒同步。如果仍观察到明显闪烁，检查服务器日志中的 `server session released` / `server session resumed` 配对；可以调大 `liveSessionMinReplaceIntervalMs`，或在不需要服务器实时会话历史时设为 `replaceLiveServerSession: false`（文件仍同步）。
 
 ## 视频预览
 

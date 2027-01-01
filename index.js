@@ -5,7 +5,15 @@ import crypto from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { pipeline } from 'node:stream/promises';
 import { VERSION, TAR, configOf } from './lib/config.js';
-import { localSessionFile, remoteSessionFile, remapSession, pathMappingsFor } from './lib/session.js';
+import {
+  localSessionFile,
+  remoteSessionFile,
+  remapSession,
+  pathMappingsFor,
+  lastCompletedTurnSeq,
+  readSessionEvents,
+  stripTrailingEndSeed,
+} from './lib/session.js';
 import { installAutoSync } from './lib/auto-sync.js';
 import { applyVideoRoute } from './lib/video-route.js';
 import { installSessionRetention, runSessionRetention, formatRetentionReport } from './lib/session-retention.js';
@@ -281,6 +289,25 @@ async function waitForTriggerGone(server, triggerPath, timeoutMs = 5000) {
   return false;
 }
 
+async function sessionFilesEquivalent(stagedPath, targetPath) {
+  const [stagedHash, targetHash] = await Promise.all([sha256File(stagedPath), sha256File(targetPath)]);
+  if (stagedHash === targetHash) return true;
+  try {
+    const staged = readSessionEvents(fs.readFileSync(stagedPath));
+    const target = readSessionEvents(fs.readFileSync(targetPath));
+    if (JSON.stringify(staged.header) !== JSON.stringify(target.header)) return false;
+    const stagedEvents = stripTrailingEndSeed(staged.events);
+    const targetEvents = stripTrailingEndSeed(target.events);
+    if (stagedEvents.length !== targetEvents.length) return false;
+    for (let index = 0; index < stagedEvents.length; index++) {
+      if (JSON.stringify(stagedEvents[index]) !== JSON.stringify(targetEvents[index])) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function syncToServer(ctx, cfg) {
   if (!fs.existsSync(cfg.localRoot)) throw new Error(`local root missing: ${cfg.localRoot}`);
   const sessionIds = configuredSessionIds(cfg);
@@ -359,13 +386,18 @@ async function syncToServer(ctx, cfg) {
       const stagedSession = path.posix.join(syncDir, `session-${sessionNonce}.zstd`);
       try {
         const sessionSource = localSessionFile(cfg, sessionId);
+        const maxSeq = localLive ? lastCompletedTurnSeq(fs.readFileSync(sessionSource)) : undefined;
         const snapshot = remapSession(sessionSource, sessionRemapped, cfg.serverCwd, {
           expectedId: sessionId,
           pathMappings: pathMappingsFor(cfg, 'to-server'),
           allowTruncatedTail: localLive,
+          maxSeq,
         });
         if (snapshot.droppedTailBytes > 0) {
           log('live session snapshot dropped incomplete tail', sessionId, String(snapshot.droppedTailBytes), 'bytes');
+        }
+        if (snapshot.droppedEvents > 0) {
+          log('live session snapshot trimmed to completed turn', sessionId, String(snapshot.droppedEvents), 'events');
         }
         scp(cfg.server, sessionRemapped, sessionRemote);
         ssh(cfg.server, `sudo -n install -d -o deepseekharness -g deepseekharness -m 700 ${shellQuote(syncDir)} && sudo -n install -o deepseekharness -g deepseekharness -m 600 ${shellQuote(sessionRemote)} ${shellQuote(stagedSession)}`);
@@ -1543,8 +1575,7 @@ function applyServer(ctx, cfg) {
         const target = remoteSessionFile(cfg, sessionId);
         let unchanged = false;
         if (fs.existsSync(target)) {
-          const [stagedHash, targetHash] = await Promise.all([sha256File(stagedSession), sha256File(target)]);
-          unchanged = stagedHash === targetHash;
+          unchanged = await sessionFilesEquivalent(stagedSession, target);
         }
         const agents = ctx.get?.('agents');
         const live = agents?.get?.(sessionId);

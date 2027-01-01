@@ -66,7 +66,8 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 - 轮询 `<serverRoot>/.dsh-sync/attach.json`；
 - 解析 `{sessionId, workspaceId, nonce, replaceSession, localRunning}`；
 - `replaceSession` 为 true 时，快照位于 `.dsh-sync/session-<nonce>.zstd`：
-  - 先对暂存快照和当前服务器会话做 SHA-256 比较；相同则返回 `unchanged: true`，不释放、不替换、不重挂；
+  - 本地 live 快照先裁剪到最后一个 `turn/end`，当前回合的中间状态不进入服务器快照；
+  - 先对暂存快照和当前服务器会话做 SHA-256 比较；不同时解析事件并忽略尾部 `session/end-seed` 后比较，相同则返回 `unchanged: true`，不释放、不替换、不重挂；
   - 目标会话 live 且 idle：先确保工作区成员存在；把暂存快照复制到目标会话同目录的 `.session-sync-<nonce>.tmp`；`disposeIdleAgent` 在 AgentRegistry/所有已注册 Cordis fiber 中查找 `agentLoop.lifecycle(<sessionId>)` effect，调用 disposer 释放写句柄；`fs.renameSync` 原子替换会话文件；重新 attach；通过 `sessionController.resolveAgent(sessionId)` 立即恢复 live 会话并记录 `resumed`；
   - 本地 running（payload `localRunning: true`）且服务器 live 时，按 `liveSessionMinReplaceIntervalMs` 节流：窗口内返回 `deferred: true`，不释放 live 会话；本地回合结束（`localRunning: false`）时立即替换；
   - 目标会话 running：不打断，文件已同步，ack 返回 `deferred: true` 与原因；本地在 `autoSyncDeferredRetryMs` 后重试；
@@ -217,6 +218,7 @@ DSH base profile 启用 HMR 时：
 - 自动同步：默认关闭、running/idle 触发、running 时 flush、`autoSyncWhileRunning: false`、多会话目标、启动补同步、同步中 follow-up、session flush 防抖、定时兜底、skipped 结果、dispose 清理。
 - 多会话配置/路径：`additionalSessionIds` 规范化、`syncSessionIds` 去重、`remoteSessionFile(cfg, sessionId)` 多会话路径、服务器 refresh 挂载多个会话。
 - 会话显示稳定性：内容哈希相同跳过替换、原子临时文件替换、替换后 live 恢复、本地 running 期间 live 替换节流、本地回合结束立即刷新。
+- 回合边界：live 快照裁剪到最后一个 `turn/end`；`readSessionEvents` / `lastCompletedTurnSeq` / `stripTrailingEndSeed` 支持边界与恢复标记处理。
 - 会话快照与 live 释放：不完整尾帧丢弃、`findAgentLifecycleDisposer` 扫描所有 Cordis fiber、空闲 agent 释放、运行中 agent 不打断、非 ASCII 增量归档。
 - 会话保留：保护 live/pinned/archived/target/最近 N 个；仅删除超过窗口的会话；备份后删除；投影缓存清理。
 - 任务流转：默认自动执行、发送前审批、缺少审批 blocked、审批后不限制工具、任务会话创建与提示词、结果回退、产物缺失降级、超时取消、lease/重试/幂等、信号领取/ack/过期、handoff 保留清理。

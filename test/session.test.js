@@ -7,6 +7,9 @@ import zlib from 'node:zlib';
 import {
   scanZstdFrames,
   remapSession,
+  readSessionEvents,
+  lastCompletedTurnSeq,
+  stripTrailingEndSeed,
   localSessionFile,
   remoteSessionFile,
   pathMappingsFor,
@@ -109,6 +112,54 @@ test('a live snapshot drops only the incomplete trailing zstd frame', () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('a live snapshot trims to the last completed turn boundary', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-video-sync-session-'));
+  try {
+    const header = { type: 'session', version: 4, id: 'session-test', createdAt: 1, cwd: 'C:\\old', isSeeded: false };
+    const events = [
+      { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } },
+      { type: 'step/start', seq: 1, time: 2, data: { turn: 1, step: 1 } },
+      { type: 'step/end', seq: 2, time: 3, data: { turn: 1, step: 1 } },
+      { type: 'turn/end', seq: 3, time: 4, data: { turn: 1, reason: { kind: 'completed' } } },
+      { type: 'turn/start', seq: 4, time: 5, data: { turn: 2 } },
+      { type: 'step/start', seq: 5, time: 6, data: { turn: 2, step: 1 } },
+      { type: 'assistant/message', seq: 6, time: 7, data: { turn: 2, step: 1, message: { role: 'assistant', content: [] } } },
+    ];
+    const buffer = Buffer.concat([frame(JSON.stringify(header)), ...events.map((event) => frame(JSON.stringify(event)))]);
+    const source = path.join(dir, 'source.zstd');
+    const target = path.join(dir, 'target.zstd');
+    fs.writeFileSync(source, buffer);
+    assert.equal(lastCompletedTurnSeq(buffer), 3);
+
+    const result = remapSession(source, target, 'D:\\new', {
+      expectedId: 'session-test',
+      maxSeq: 3,
+    });
+    assert.equal(result.droppedEvents, 3);
+    const parsed = readSessionEvents(fs.readFileSync(target));
+    assert.deepEqual(parsed.events.map((event) => event.seq), [0, 1, 2, 3]);
+    assert.equal(parsed.events.at(-1).type, 'turn/end');
+
+    const headerOnly = remapSession(source, target, 'D:\\new', {
+      expectedId: 'session-test',
+      maxSeq: -1,
+    });
+    assert.equal(headerOnly.droppedEvents, 7);
+    assert.deepEqual(readSessionEvents(fs.readFileSync(target)).events, []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('trailing server seed markers are ignored when comparing snapshots', () => {
+  const events = [
+    { type: 'turn/end', seq: 0 },
+    { type: 'session/end-seed', seq: 1 },
+    { type: 'session/end-seed', seq: 2 },
+  ];
+  assert.deepEqual(stripTrailingEndSeed(events).map((event) => event.seq), [0]);
 });
 
 test('session path helpers use the configured roots', () => {

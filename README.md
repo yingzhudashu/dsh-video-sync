@@ -14,7 +14,7 @@ The main design goal is a **restart-free handoff**: installing or updating the p
 - **HMR-friendly**: plugin install/update is a profile recomposition. With the base profile's HMR enabled, no DSH process restart is needed.
 - **Optional automatic local-to-server sync (v1.6.0):** runs while the target local session is running as well as after it goes idle, including a startup catch-up and a configurable timer fallback. Files and completed-turn session snapshots are synced; it never auto-pulls. An idle live server session is released and replaced with the new snapshot; a running server session only defers the snapshot while files still sync.
 - **Multi-session queue (v1.7.0):** the primary `sessionId` plus any `additionalSessionIds` are synced as one queue. Workspace files are uploaded once per pass; each configured session snapshot is uploaded, replaced and attached in order. Auto-sync listens to every configured session, and retention/cleanup protect all of them.
-- **Stable session display (v1.8.0):** the server hashes the staged snapshot against the current session and skips replacement when unchanged, swaps changed sessions with an atomic rename, keeps workspace membership before releasing a live agent, and resumes the live session immediately after replacement. While the local session is running, live server replacement is throttled to `liveSessionMinReplaceIntervalMs` (default 2 minutes) so the page stays stable; a local turn end refreshes immediately.
+- **Stable session display (v1.8.0/v1.8.1):** live snapshots are trimmed to the last completed `turn/end`, so a long running turn keeps the server snapshot unchanged; the server ignores trailing `session/end-seed` markers appended by resume when comparing snapshots, swaps changed sessions with an atomic rename, keeps workspace membership before releasing a live agent, and resumes the live session immediately after replacement. Rapidly changing completed turns are throttled to `liveSessionMinReplaceIntervalMs` (default 2 minutes); a local turn end refreshes once.
 - **Relocatable file links**: when a session moves between the local and server workspaces, recorded workspace paths are rewritten in both directions (Markdown links/images, `present` deliverables, tool result paths and tool arguments). The session header `cwd` and the file links stay consistent.
 - **Built-in video preview** in the Sidebar for `.mp4`, `.m4v`, `.webm`, `.mov`, `.ogv` and `.ogg`, in both Desktop and Web, using an authenticated range-capable `/api/video` route.
 - **Server session retention** (opt-in, enabled in the server profile): keep recent sessions, never delete live/pinned/archived/target sessions, back up before deletion, and prune old backups. See [RETENTION.md](docs/RETENTION.md).
@@ -116,7 +116,8 @@ Live snapshot behavior:
 
 Display stability:
 
-- a SHA-256 comparison of the staged snapshot and the current server session skips replacement entirely when unchanged, so unchanged sessions are never released or reattached;
+- live snapshots are trimmed to the last completed `turn/end`; while a local turn is running, the snapshot stays constant;
+- comparison skips replacement when the staged snapshot and current server session match after ignoring trailing `session/end-seed` markers appended by resume;
 - changed session files are copied beside the target and atomically renamed, so readers never see a truncated log;
 - workspace membership is ensured before releasing a live agent, and the live agent is resumed immediately after the atomic swap;
 - while the local session is running, live server replacement is throttled to at most once per `liveSessionMinReplaceIntervalMs` (default 120000 ms); when the local session becomes idle, the next sync refreshes immediately.
@@ -271,7 +272,7 @@ npm test
 npm run check
 ```
 
-The 95 unit tests cover manifest hashing/diffing, empty-directory handling, non-ASCII incremental archives, session frame/path remapping and incomplete-tail snapshots, idle live-session release, multi-session config/auto-sync targets, auto-sync triggers/guards/timers/startup/follow-up, video range serving, Client renderer registration, session retention selection/backup/deletion, handoff approval/lease/signal/executor/poller behavior, handoff retention, guarded manual session cleanup and plugin command registration. The GitHub Actions workflow runs the same tests on Node.js 24.
+The 98 unit tests cover manifest hashing/diffing, empty-directory handling, non-ASCII incremental archives, session frame/path remapping, incomplete-tail and completed-turn snapshots, end-seed-aware comparison, idle live-session release, multi-session config/auto-sync targets, auto-sync triggers/guards/timers/startup/follow-up, video range serving, Client renderer registration, session retention selection/backup/deletion, handoff approval/lease/signal/executor/poller behavior, handoff retention, guarded manual session cleanup and plugin command registration. The GitHub Actions workflow runs the same tests on Node.js 24.
 
 Manual integration tests against a real server are described in [docs/USAGE.md](docs/USAGE.md#测试).
 

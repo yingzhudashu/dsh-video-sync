@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { apply, name, inject, VERSION } from '../index.js';
 
 async function waitFor(check, timeoutMs = 2000) {
@@ -13,6 +14,12 @@ async function waitFor(check, timeoutMs = 2000) {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   throw new Error('timed out waiting for condition');
+}
+
+function sessionFrame(value) {
+  return zlib.zstdCompressSync(Buffer.from(`${JSON.stringify(value)}\n`, 'utf8'), {
+    params: { [zlib.constants.ZSTD_c_checksumFlag]: 1 },
+  });
 }
 
 function makeCtx(services = {}) {
@@ -130,7 +137,7 @@ test('server mode registers the command and attaches a delivered session in-proc
     assert.deepEqual([...workspace.sessionIds].sort(), [sessionId, secondId].sort());
     const status = await command.handler({ rawInput: 'status', agent: {}, attachments: [] });
     assert.match(status.text, /attached: yes/);
-    assert.match(status.text, /plugin: @local\/video-generator-sync 1\.8\.0/);
+    assert.match(status.text, /plugin: @local\/video-generator-sync 1\.8\.1/);
     assert.match(status.text, new RegExp(secondId));
   } finally {
     for (const dispose of disposers.reverse()) dispose();
@@ -266,6 +273,62 @@ test('server trigger replaces an idle live session and defers while it is runnin
     assert.equal(fs.readFileSync(target, 'utf8'), 'snapshot-nonce-idle-2');
     assert.equal(live, true);
     assert.equal(disposeCalls, 2);
+  } finally {
+    for (const dispose of disposers.reverse()) dispose();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('server treats a trailing session/end-seed marker as an unchanged snapshot', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-video-sync-endseed-'));
+  const sessionId = 'session-test';
+  const projectDir = '--project--';
+  const sessionDir = path.join(root, 'sessions', projectDir, sessionId);
+  fs.mkdirSync(sessionDir, { recursive: true });
+  const header = { type: 'session', version: 4, id: sessionId, createdAt: 1, cwd: root, isSeeded: false };
+  const turnEnd = { type: 'turn/end', seq: 0, time: 1, data: { turn: 1, reason: { kind: 'completed' } } };
+  const endSeed = { type: 'session/end-seed', seq: 1, time: 2, data: {} };
+  const base = Buffer.concat([sessionFrame(header), sessionFrame(turnEnd)]);
+  fs.writeFileSync(path.join(sessionDir, 'session.v4.jsonl.zstd'), Buffer.concat([base, sessionFrame(endSeed)]));
+  const workspace = {
+    title: 'demo',
+    sessionIds: [],
+    async attachSession(id) { if (!this.sessionIds.includes(id)) this.sessionIds.push(id); },
+  };
+  const registry = { get: (id) => (id === 'workspace-test' ? workspace : undefined) };
+  const { ctx, disposers } = makeCtx({ workspaceRegistry: registry });
+  const syncDir = path.join(root, '.dsh-sync');
+  fs.mkdirSync(syncDir, { recursive: true });
+  const trigger = path.join(syncDir, 'attach.json');
+  const ackFile = path.join(syncDir, 'attach-result.json');
+  try {
+    apply(ctx, {
+      mode: 'server',
+      serverRoot: root,
+      serverSessionRoot: path.join(root, 'sessions'),
+      serverSessionProjectDir: projectDir,
+      serverWorkspaceId: 'workspace-test',
+      sessionId,
+      pollMs: 20,
+      handoffEnabled: false,
+    });
+    const nonce = 'nonce-endseed';
+    fs.writeFileSync(path.join(syncDir, `session-${nonce}.zstd`), base);
+    fs.writeFileSync(trigger, JSON.stringify({
+      sessionId,
+      workspaceId: 'workspace-test',
+      nonce,
+      replaceSession: true,
+      localRunning: false,
+    }));
+    const ack = await waitFor(() => {
+      if (!fs.existsSync(ackFile)) return null;
+      const value = JSON.parse(fs.readFileSync(ackFile, 'utf8'));
+      return value.nonce === nonce ? value : null;
+    });
+    assert.equal(ack.ok, true);
+    assert.equal(ack.unchanged, true);
+    assert.equal(ack.replaced, undefined);
   } finally {
     for (const dispose of disposers.reverse()) dispose();
     fs.rmSync(root, { recursive: true, force: true });
