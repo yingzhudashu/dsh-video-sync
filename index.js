@@ -205,6 +205,13 @@ async function waitForAck(server, ackPath, nonce, timeoutMs = 20000) {
 async function syncToServer(ctx, cfg) {
   if (!fs.existsSync(cfg.localRoot)) throw new Error(`local root missing: ${cfg.localRoot}`);
   const sessionSource = localSessionFile(cfg);
+  if (cfg.refuseLiveServerSession) {
+    const lockPath = path.posix.join(path.posix.dirname(remoteSessionFile(cfg)), 'session.lock');
+    const state = ssh(cfg.server, `sudo -n test -e ${shellQuote(lockPath)} && echo live || echo cold`).trim();
+    if (state === 'live') {
+      throw new Error('server session is live in server DSH; close the server session and reload/restart server DSH once before syncing, or the page will keep the old in-memory history');
+    }
+  }
   const stamp = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
   const archive = path.join(os.tmpdir(), `dsh-vg-sync-${stamp}.tar.gz`);
   const remapped = path.join(os.tmpdir(), `dsh-vg-session-${stamp}.zstd`);
@@ -352,7 +359,8 @@ function statusLocal(cfg, auto = null) {
     lines.push('auto sync: disabled');
   }
   try {
-    const out = ssh(cfg.server, `sudo -n du -sh ${shellQuote(cfg.serverRoot)} 2>/dev/null; sudo -n test -f ${shellQuote(remoteSessionFile(cfg))} && echo 'server session: present' || echo 'server session: missing'; sudo -n test -f ${shellQuote(path.posix.join(cfg.serverRoot, '.dsh-sync', 'attach.json'))} && echo 'trigger: present' || echo 'trigger: absent'`);
+    const lockPath = path.posix.join(path.posix.dirname(remoteSessionFile(cfg)), 'session.lock');
+    const out = ssh(cfg.server, `sudo -n du -sh ${shellQuote(cfg.serverRoot)} 2>/dev/null; sudo -n test -f ${shellQuote(remoteSessionFile(cfg))} && echo 'server session: present' || echo 'server session: missing'; sudo -n test -e ${shellQuote(lockPath)} && echo 'server session state: live' || echo 'server session state: cold'; sudo -n test -f ${shellQuote(path.posix.join(cfg.serverRoot, '.dsh-sync', 'attach.json'))} && echo 'trigger: present' || echo 'trigger: absent'`);
     lines.push(...out.trim().split(/\r?\n/).filter(Boolean));
   } catch (error) {
     lines.push(`server check failed: ${String(error?.message || error)}`);

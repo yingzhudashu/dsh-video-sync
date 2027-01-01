@@ -107,6 +107,12 @@ The sync now rewrites every absolute path under the workspace root in the sessio
 
 The mapping is bidirectional: local → server uses `localRoot → serverRoot`, and server → local uses the reverse. Paths outside the workspace (temporary files, unrelated user directories, elided links such as `D:/...`) are not rewritten and may still be unavailable on the other host. Changed-file review cards are Host-memory snapshots and do not survive a Host restart; this is a DSH limitation rather than a path mapping failure.
 
+### Live server session caveat
+
+DSH keeps a server Session that has been opened in memory and holds its `session.lock`. Replacing the session file while that live agent exists does not update the page's in-memory history, and the page may keep showing old absolute paths. The local `to-server` command now checks for this lock and refuses to overwrite a live server session.
+
+If the server page already holds an old in-memory session, refresh it after closing the session or restart the server DSH once to release the live agent and reload the corrected session file. This one-time reload is only needed for an already-live server session; normal local-to-server sync operations themselves still do not restart DSH. When switching back to the server, close/reload the server page first so the live guard can pass.
+
 ## Video preview
 
 Open a video file from a Markdown link, `present` card or file tree; the Sidebar selects the video renderer. The Host registers an authenticated `GET|HEAD /api/video?path=<absolute path>` route with byte-range support, and the Client renders a native `<video controls>` element. This works in both the Desktop `dsh-app://app` page and the Web deployment.
@@ -116,6 +122,7 @@ Supported extensions: `.mp4`, `.m4v`, `.webm`, `.mov`, `.ogv`, `.ogg`. Playback 
 ## Restart and refresh behavior
 
 - **Server DSH:** no restart for plugin installation, plugin updates, or session import. The server plugin uses the in-process workspace registry. Verify with `systemctl show deepseekharness.service -p MainPID -p NRestarts`.
+- **Live server session:** if the target server session is currently open/live, `to-server` refuses to overwrite it; close/reload that server session or restart server DSH once before syncing.
 - **Local DSH:** no restart for `to-server` or for plugin installation/update under HMR. Refresh an already-open page to see a newly imported session or a newly registered command.
 - **Local computer:** no reboot is required for any of these operations.
 - **`from-server`:** the target session must be cold in the local DSH. If it is live, the plugin refuses the overwrite. Close the target session, or open a local DSH session that does not load it, before pulling. This is a safety requirement, not a computer reboot requirement.
