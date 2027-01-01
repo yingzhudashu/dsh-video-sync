@@ -175,7 +175,7 @@
   - 新会话：`783` 事件被裁剪。
 - 服务器主会话快照现在结束于 `6996:turn/end`，原始尾部为 `6997:session/end-seed`；去掉 end-seed 后与本地事件前缀匹配 **6997/6997**。
 - 新会话服务器快照结束于 `830:turn/end`，与本地前缀匹配 **831/831**。
-- 主会话在 19:49:36 完成一次 release→resume（19:49:38）后，19:50:58 的后续同步直接 `auto sync complete`，服务器日志没有新的 release/resume；说明 running 回合期间快照保持稳定，不再反复闪烁。
+- 主会话在 19:49:36 完成一次 release→resume（19:49:38）后，19:50:58 的后续同步直接 `auto sync complete`；19:53–19:56 连续多轮同步仍裁剪 286–349 个事件、服务器无新的 release/resume，说明 running 回合期间快照保持稳定，不再反复闪烁。
 - 服务器插件 `1.8.1`，`sessionController=true agents=true`，active，MainPID `3468564`，`NRestarts=0`。
 - 单元测试 98 项通过；`npm run check` 通过。
 
