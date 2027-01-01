@@ -1,12 +1,12 @@
-# VideoGenerator sync for DeepSeek Harness
+# VideoGenerator sync and task handoff for DeepSeek Harness
 
-A Host plugin for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai) that synchronizes a VideoGenerator workspace and one DSH session between a local desktop and a Linux server.
+A Host plugin for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai) that synchronizes a VideoGenerator workspace and one DSH session between a local desktop and a Linux server, and hands off tasks and results in both directions.
 
-The main design goal is a **restart-free handoff**: installing or updating the plugin, and importing a session on the server, do not require restarting the server's DSH process.
+The main design goal is a **restart-free handoff**: installing or updating the plugin, importing a session on the server, and handing off tasks do not require restarting the server's DSH process.
 
 ## Features
 
-- Slash commands in DSH: `/video-sync status`, `/video-sync to-server`, `/video-sync from-server` locally; `/video-sync status`, `/video-sync refresh` on the server.
+- Slash commands in DSH: `/video-sync status`, `/video-sync to-server`, `/video-sync from-server` locally; `/video-sync status`, `/video-sync refresh` on the server; plus `/handoff` commands for task handoff on both sides.
 - **Incremental file sync** using SHA-256 manifests. Only changed files are transferred after the first sync; empty directories are preserved.
 - **Session header remapping** for DSH v4 zstd session logs, with a session-id check and byte-for-byte preservation of later frames.
 - **Server-side hot attach**: the server plugin calls `workspaceRegistry.get(workspaceId).attachSession(sessionId)` in-process. No server DSH restart is needed.
@@ -16,6 +16,7 @@ The main design goal is a **restart-free handoff**: installing or updating the p
 - **Relocatable file links**: when a session moves between the local and server workspaces, recorded workspace paths are rewritten in both directions (Markdown links/images, `present` deliverables, tool result paths and tool arguments). The session header `cwd` and the file links stay consistent.
 - **Built-in video preview** in the Sidebar for `.mp4`, `.m4v`, `.webm`, `.mov`, `.ogv` and `.ogg`, in both Desktop and Web, using an authenticated range-capable `/api/video` route.
 - **Server session retention** (opt-in, enabled in the server profile): keep recent sessions, never delete live/pinned/archived/target sessions, back up before deletion, and prune old backups. See [RETENTION.md](docs/RETENTION.md).
+- **Bidirectional task handoff**: task books, durable state, dedicated task sessions, results, attachments and artifacts move through two one-way spools. Auto-execution is on by default; approval is completed by the sender before handoff, and an approved task may use every tool and method needed to finish. Local machines poll a server-written pull signal, so all bulk transfer stays locally initiated. See [HANDOFF.md](docs/HANDOFF.md).
 - Small dependency footprint: Node.js built-ins only; server manifest uses Python 3.
 - Portable unit tests and a GitHub Actions workflow.
 
@@ -62,6 +63,30 @@ Server:
 /video-sync refresh
 ```
 
+Task handoff:
+
+```text
+# local
+/handoff send <task.json>
+/handoff list
+/handoff status <taskId>
+/handoff result <taskId>
+/handoff run <taskId>
+/handoff retry <taskId>
+/handoff pull
+/handoff push
+
+# server
+/handoff send <task.json>
+/handoff list
+/handoff status <taskId>
+/handoff result <taskId>
+/handoff run <taskId>
+/handoff retry <taskId>
+/handoff resend <taskId>
+/handoff prune-signals
+```
+
 - `to-server` — computes local and server manifests, uploads only changed files/directories, remaps the session header to the server workspace, uploads the session, and asks the server plugin to attach it. It does **not** restart the server DSH.
 - `from-server` — pulls changed files/directories and the session back to the local workspace. It is a handoff operation: the target session must not be live in the local DSH.
 - `status` — reports local/remote workspace sizes, session presence and trigger state.
@@ -95,6 +120,25 @@ Guards:
 
 `/video-sync status` shows whether auto sync is enabled, whether the target is running/syncing, the last success time, and the last error.
 
+## Task handoff
+
+`handoff/` contains two one-way spools:
+
+```text
+handoff/local-to-server/{tasks,state,results,attachments}
+handoff/server-to-local/{tasks,state,results,attachments}
+```
+
+- **Auto-execution:** a task defaults to `autoExecute: true`. The receiving plugin claims it, creates a dedicated DSH task session, and sends the task prompt; the main synchronized session is never overwritten.
+- **Sender-side approval:** if `requiresApproval: true`, the sender must include an approved record before the task is sent. The receiver validates the record and executes without asking its own user again. A missing or unapproved record marks the task `blocked` and creates no session.
+- **Full tool access after approval:** approved task sessions use the `danger-full-access` permission preset and the plugin auto-allows execution-time approval requests. There is no tool whitelist; `approval.note` is audit metadata only.
+- **Locally initiated transfer:** the server writes `.dsh-sync/pull/<signalId>.json`; the local plugin polls every 30 s, claims the signal, pulls the named task/result/artifact paths, and writes an ack. The server never pushes files to the local machine.
+- **Durable state and retries:** `state/<taskId>.json` carries status, worker, session id, attempt and lease. Tasks are claimed atomically; expired leases can be retried within `maxAttempts`; terminal tasks are not re-run.
+- **Result and artifact transfer:** the agent writes `result.json` under the task result directory. Declared artifacts are verified and included in the pull/push paths. Missing `result.json` is synthesized from the final assistant message as `needs_review`; missing declared artifacts downgrade a done result to `needs_review`.
+- **Retention:** handoff records are pruned after 30 days when terminal; pull signals and acks after 7 days. Task sessions fall under the normal session retention policy.
+
+Full protocol, examples and commands: [HANDOFF.md](docs/HANDOFF.md).
+
 ## File links after sync
 
 DSH stores file links and `present` deliverables as absolute paths. Moving only the session header `cwd` leaves those links pointing at the old machine, which makes the document preview show “File not found. It may have been moved or deleted.”
@@ -123,6 +167,7 @@ Supported extensions: `.mp4`, `.m4v`, `.webm`, `.mov`, `.ogv`, `.ogg`. Playback 
 ## Restart and refresh behavior
 
 - **Server DSH:** no restart for plugin installation, plugin updates, or session import. The server plugin uses the in-process workspace registry. Verify with `systemctl show deepseekharness.service -p MainPID -p NRestarts`.
+- **Task handoff:** no restart for sending, claiming, executing or returning a task. The executor uses the in-process `sessionController` to create a dedicated task session. If a plugin update is not picked up by HMR, toggle the plugin row off/on in Plugins; no DSH restart is required.
 - **Live server session:** if the target server session is currently open/live, `to-server` refuses to overwrite it; close/reload that server session or restart server DSH once before syncing.
 - **Local DSH:** no restart for `to-server` or for plugin installation/update under HMR. Refresh an already-open page to see a newly imported session or a newly registered command.
 - **Local computer:** no reboot is required for any of these operations.
@@ -161,6 +206,13 @@ Defaults live in [lib/config.js](lib/config.js) and can be overridden through th
     autoSyncDebounceMs: 2000
     autoSyncMinIntervalMs: 30000
     autoSyncIntervalMinutes: 15
+    handoffEnabled: true
+    handoffAutoExecute: true
+    handoffTaskPermissionPreset: danger-full-access
+    handoffAutoApproveTools: true
+    handoffPullPollMs: 30000
+    handoffSignalTtlMinutes: 10080
+    handoffRetentionDays: 30
 ```
 
 `incremental: false` forces the original full tar transfer and is useful for troubleshooting.
@@ -184,13 +236,14 @@ npm test
 npm run check
 ```
 
-The unit tests cover manifest hashing/diffing, empty-directory handling, session frame/path remapping, live-session refusal, auto-sync triggers/guards/timers, video range serving, Client renderer registration, session retention selection/backup/deletion and plugin command registration. The GitHub Actions workflow runs the same tests on Node.js 24.
+The unit tests cover manifest hashing/diffing, empty-directory handling, session frame/path remapping, live-session refusal, auto-sync triggers/guards/timers, video range serving, Client renderer registration, session retention selection/backup/deletion, handoff approval/lease/signal/executor/poller behavior, handoff retention and plugin command registration. The GitHub Actions workflow runs the same tests on Node.js 24.
 
 Manual integration tests against a real server are described in [docs/USAGE.md](docs/USAGE.md#测试).
 
 ## Documentation
 
 - [中文使用说明](docs/USAGE.md)
+- [任务流转（Handoff）](docs/HANDOFF.md)
 - [实现细节](docs/DETAIL.md)
 - [服务器会话清理策略](docs/RETENTION.md)
 

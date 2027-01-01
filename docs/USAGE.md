@@ -10,6 +10,7 @@
 | `/video-sync to-server` | 不需要 | 不需要 | **不需要**，插件在进程内挂载会话 | 刷新服务器页面查看新会话 |
 | 自动同步（开启后） | 不需要 | 不需要 | **不需要**，仍走进程内挂载 | 刷新服务器页面查看新内容 |
 | `/video-sync from-server` | 不需要 | 目标会话不能处于 live 状态；通常不需要重启 DSH，必要时可重启本地 DSH 且不要打开目标会话 | 不需要 | 刷新或重新打开本地会话 |
+| 任务流转（`/handoff`） | 不需要 | 不需要；若更新后命令未出现，禁用再启用插件行触发重载 | 不需要 | 任务会话会出现在对应工作区，刷新页面查看 |
 | 首次手动导入（插件出现之前） | 不需要 | 不需要 | 曾为首次手动导入重启过一次 | — |
 
 结论：
@@ -95,6 +96,13 @@ C:\Users\<you>\Documents\dsh-video-sync
     autoSyncDebounceMs: 2000
     autoSyncMinIntervalMs: 30000
     autoSyncIntervalMinutes: 15
+    handoffEnabled: true
+    handoffAutoExecute: true
+    handoffTaskPermissionPreset: danger-full-access
+    handoffAutoApproveTools: true
+    handoffPullPollMs: 30000
+    handoffSignalTtlMinutes: 10080
+    handoffRetentionDays: 30
 ```
 
 常用配置：
@@ -120,6 +128,15 @@ C:\Users\<you>\Documents\dsh-video-sync
 | `sessionRetentionKeep` | 始终保留最近多少个会话，默认 20 |
 | `sessionRetentionIntervalHours` | 自动清理间隔（小时），默认 24；0 关闭定时器 |
 | `sessionRetentionBackupDays` | 会话备份保留天数，默认 14 |
+| `handoffEnabled` | 是否启用任务流转，默认 `true` |
+| `handoffAutoExecute` | 是否自动执行新任务，默认 `true` |
+| `handoffTaskPermissionPreset` | 任务会话权限预设，默认 `danger-full-access` |
+| `handoffAutoApproveTools` | 是否自动放行任务会话的执行期审批，默认 `true` |
+| `handoffPullPollMs` | 本地拉取信号轮询间隔，默认 30000 |
+| `handoffSignalTtlMinutes` | 信号有效期（分钟），默认 10080（7 天） |
+| `handoffRetentionDays` | 终态任务记录保留天数，默认 30 |
+
+完整的任务流转配置、审批规则、信号协议和故障排查见 [HANDOFF.md](HANDOFF.md)。
 
 ## 命令
 
@@ -129,6 +146,15 @@ C:\Users\<you>\Documents\dsh-video-sync
 /video-sync status
 /video-sync to-server
 /video-sync from-server
+
+/handoff send <task.json>
+/handoff list
+/handoff status <taskId>
+/handoff result <taskId>
+/handoff run <taskId>
+/handoff retry <taskId>
+/handoff pull
+/handoff push
 ```
 
 服务器：
@@ -136,6 +162,15 @@ C:\Users\<you>\Documents\dsh-video-sync
 ```text
 /video-sync status
 /video-sync refresh
+
+/handoff send <task.json>
+/handoff list
+/handoff status <taskId>
+/handoff result <taskId>
+/handoff run <taskId>
+/handoff retry <taskId>
+/handoff resend <taskId>
+/handoff prune-signals
 ```
 
 `status` 会输出插件版本、本地/远端大小、会话文件、触发器状态和自动同步状态。`refresh` 重新把配置的会话挂到配置的工作区。
@@ -169,6 +204,59 @@ C:\Users\<you>\Documents\dsh-video-sync
 - 单写者原则仍然有效：自动同步开启时，不要在服务器端同时编辑同一会话。
 
 `/video-sync status` 会显示 `auto sync: enabled/disabled`、目标是否 running/syncing、上次成功时间和上次错误。
+
+## 任务流转（Handoff）
+
+`handoff/` 采用两个单向 spool，避免双方同时写同一文件：
+
+```text
+handoff/local-to-server/{tasks,state,results,attachments}
+handoff/server-to-local/{tasks,state,results,attachments}
+```
+
+核心规则：
+
+- **自动执行默认开启**：任务默认 `autoExecute: true`，接收方自动领取、创建任务专用会话并投递任务。
+- **审批在发送前完成**：`requiresApproval: true` 的任务必须由发送方带有效审批记录；接收方只校验记录，不再二次审批。缺少审批记录会标记 `blocked`，不创建会话。
+- **审批通过后不限制工具**：任务会话默认使用 `danger-full-access`，插件自动放行执行期审批请求；不设工具白名单，`approval.note` 仅作审计。
+- **本地主动拉取**：服务器写 `.dsh-sync/pull/<signalId>.json`，本地每 30 秒轮询、领取、拉取并写 ack。服务器不会主动连接本地。
+- **任务专用会话**：不覆盖主同步会话；任务会话出现在对应工作区，受会话保留策略管理。
+- **结果可验证**：Agent 写 `result.json`，插件校验声明的产物；缺少 `result.json` 会从最后一条 assistant 消息生成 `needs_review` 结果；声明的产物缺失会把 `done` 降级为 `needs_review`。
+- **产物传输**：`result.json` 中声明的、未被排除规则排除的产物路径会加入拉取/回传路径。
+
+最小示例：在本地写 `handoff/local-to-server/drafts/task.json`：
+
+```json
+{
+  "title": "生成 SH03 预演",
+  "objective": "按提示词和参考图生成 1 张 1536×864 预演，并验证尺寸。",
+  "inputs": ["projects/time-race-across-stories/..."],
+  "acceptance": ["输出文件存在", "尺寸和 SHA-256 记录在 result.json"],
+  "autoExecute": true,
+  "requiresApproval": false
+}
+```
+
+然后执行 `/handoff send handoff/local-to-server/drafts/task.json`。服务器会自动执行，完成后写拉取信号；本地轮询到信号后拉取结果，用 `/handoff result <taskId>` 查看。
+
+需要审批时：
+
+```json
+{
+  "title": "调用外部 API 生成并发布",
+  "objective": "...",
+  "requiresApproval": true,
+  "approval": {
+    "approved": true,
+    "approvedBy": "local-user",
+    "approvedAt": "2027-01-01T14:25:00+08:00",
+    "approvalId": "approval-20270101-001",
+    "note": "允许调用 API、写入项目素材并执行发布"
+  }
+}
+```
+
+完整协议、信号格式、状态机、附件和所有命令见 [HANDOFF.md](HANDOFF.md)。
 
 ## 服务器会话清理
 
@@ -269,6 +357,13 @@ GitHub Actions 会在 Node.js 24 上运行相同测试。
   - live 目标会话会被拒绝覆盖；
 - 排除的配音/模型/试听目录、`output/`、`tmp/archive/` 均未出现在服务器同步目录。
 - 自动同步单元测试覆盖：回合结束触发、running 时跳过、session flush 防抖、15 分钟定时兜底、并发/跳过结果、dispose 清理。
+- 任务流转单元测试覆盖：默认自动执行、发送前审批、缺少审批 blocked、审批后不限制工具、任务会话创建与提示词投递、结果回退、产物缺失降级、超时取消、lease/重试/幂等、拉取信号领取/ack/过期、handoff 保留清理。
+- 任务流转端到端实测（2027-01-01）：
+  - 本地→服务器：服务器自动创建任务会话 `session-59330f81-9c91-4305-a631-5454421de4d8`，任务 `done`，本地拉取结果和产物；
+  - 服务器→本地：本地自动创建任务会话 `session-3d9f199d-8fb5-4ed1-b75b-257bdfd4e702`，任务 `done`，本地把结果和产物推回服务器；
+  - 本地 `/handoff send`：通过真实 SSH 推送任务 `task-send-smoke-001`，服务器自动创建任务会话 `session-26514fdc-ab93-41ed-ae51-2d7ffbdb59b4`，任务 `done`，本地拉取结果和产物；
+  - 缺少审批的任务被标记 `blocked`，未创建会话、未调用模型；
+  - 服务器插件 `1.5.0` 热加载，MainPID 不变、`NRestarts=0`。
 - 文件链接修复：服务器会话中旧的本机完整路径为 0；`present` 交付路径和 Markdown 链接已改写为服务器工作区路径。
 - 服务器 live 会话保护：v1.3.2 在覆盖前检查 `session.lock`，避免服务器页面保留旧内存历史。
 - 视频预览：Client 视频渲染器在本地页面注册为 active；Range/HEAD/206/416 路由测试通过。
@@ -307,9 +402,34 @@ systemctl show deepseekharness.service -p MainPID -p ActiveState -p NRestarts
 
 `remapSession` 会校验 header 的 `id` 与配置的 `sessionId`。确认 `sessionId` 和服务器 session 目录没有配错。
 
+### 看不到 `/handoff` 或任务一直 pending
+
+先刷新页面。若本地刚更新插件，在 Plugins 中把 `include:video-generator-sync` 禁用再启用一次，触发本地插件重载；不需要重启 DSH。服务器端确认 `/video-sync status` 里 `handoff: enabled`。检查服务器工作区下是否存在 `handoff/` 和 `.dsh-sync/pull/`。
+
+### 任务 `blocked`，提示缺少审批
+
+这是发送前审批门禁。在任务书里补 `requiresApproval: true` 和有效 `approval`（至少 `approved: true`），重新发送；如果任务已经存在且只是审批记录缺失，可修正任务书后用 `/handoff run <taskId>` 手动执行。
+
+### 任务 `awaiting_manual` 或 `failed`
+
+`awaiting_manual` 用 `/handoff run <taskId>`；`failed` 先看 state 的 `error`，再用 `/handoff retry <taskId>`。超时会取消任务会话并记录失败。
+
+### 本地一直不拉取结果
+
+确认本地 DSH 在运行、SSH 可用；用 `/handoff pull` 手动触发。若服务器信号已过期，在服务器执行 `/handoff resend <taskId>` 重新写信号。检查服务器 `.dsh-sync/pull/` 下的 ack 是否已经 `done`。
+
+### 结果 `needs_review`
+
+查看 `result.json` 和 `verification`。常见原因是 Agent 没有写 `result.json`（插件会从最后一条 assistant 消息生成结果），或声明的产物路径不存在。修复产物后可重新执行任务或创建新任务。
+
+### 产物没有传过来
+
+检查产物路径是否被 `exclude` 排除（如 `.env`、`output/`、本地模型/配音目录）。需要跨端交付的产物应放在项目工作区或 `resultDir` 下；`result.json` 中的产物路径会被加入信号/回传路径。
+
 ## 安全与范围
 
 - 不传输本地配音模型、TTS 输出、试听工程。
 - 默认排除 `.env`、`.env.*`、`.git/`、缓存和锁文件。
 - 服务器写入使用受限的 `sudo -n` 命令；触发器文件只接受配置的会话/工作区 ID。
+- 任务流转只应接受来自可信本地/服务器的任务书。审批通过后的任务会话默认拥有完整工具权限，这是为了让任务尽可能执行成功；不要把未经验证的外部内容直接放进 `handoff/`。
 - 不要把 GitHub token 或 SSH 私钥写进本仓库。发布仓库只包含插件源码、文档和测试。

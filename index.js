@@ -9,6 +9,34 @@ import { localSessionFile, remoteSessionFile, remapSession, pathMappingsFor } fr
 import { installAutoSync } from './lib/auto-sync.js';
 import { applyVideoRoute } from './lib/video-route.js';
 import { installSessionRetention, runSessionRetention, formatRetentionReport } from './lib/session-retention.js';
+import { installHandoffExecutor } from './lib/handoff-executor.js';
+import { installHandoffPoller } from './lib/handoff-poller.js';
+import {
+  SPOOLS,
+  attachmentsRelDir,
+  buildPullSignal,
+  formatTaskList,
+  formatTaskStatus,
+  inspectTask,
+  isAbsoluteLike,
+  listTaskIds,
+  normalizeRelativePath,
+  prepareTask,
+  pruneHandoffSpools,
+  prunePullSignals,
+  pullSignalFile,
+  readPullSignals,
+  readResultFile,
+  readStateFile,
+  readTaskFile,
+  resultRelDir,
+  safeTaskId,
+  spoolRoot,
+  stateRelPath,
+  taskRelPath,
+  updateState,
+  writeJsonAtomic,
+} from './lib/handoff.js';
 import {
   selectedLocalPaths,
   buildLocalManifest,
@@ -17,6 +45,7 @@ import {
   diffRemote,
   remoteManifestScript,
   sha256File,
+  isExcluded,
 } from './lib/manifest.js';
 
 export const name = 'video-generator-sync';
@@ -341,7 +370,858 @@ async function syncFromServer(ctx, cfg) {
   }
 }
 
-function statusLocal(cfg, auto = null) {
+function localPath(cfg, rel) {
+  return path.join(cfg.localRoot, ...normalizeRelativePath(rel).split('/'));
+}
+
+function serverPath(cfg, rel) {
+  return path.join(cfg.serverRoot, ...normalizeRelativePath(rel).split('/'));
+}
+
+function serverPullDir(cfg) {
+  return path.join(cfg.serverRoot, '.dsh-sync', 'pull');
+}
+
+function artifactPathsForResult(cfg, result, rootKind = 'server') {
+  const paths = [];
+  for (const artifact of result?.artifacts ?? []) {
+    if (artifact?.exists === false) continue;
+    const raw = String(artifact?.path ?? '').trim();
+    if (!raw || isAbsoluteLike(raw)) continue;
+    let rel;
+    try {
+      rel = normalizeRelativePath(raw);
+    } catch {
+      continue;
+    }
+    if (isExcluded(rel, cfg.exclude)) continue;
+    const absolute = rootKind === 'local' ? localPath(cfg, rel) : serverPath(cfg, rel);
+    if (fs.existsSync(absolute)) paths.push(rel);
+  }
+  return [...new Set(paths)];
+}
+
+function ensureLocalHandoffDirs(cfg) {
+  for (const spool of SPOOLS) {
+    for (const sub of ['tasks', 'state', 'results', 'attachments']) {
+      fs.mkdirSync(path.join(cfg.localRoot, 'handoff', spool, sub), { recursive: true });
+    }
+  }
+  fs.mkdirSync(path.join(cfg.localRoot, '.dsh-sync'), { recursive: true });
+}
+
+function ensureServerHandoffDirs(cfg) {
+  for (const spool of SPOOLS) {
+    for (const sub of ['tasks', 'state', 'results', 'attachments']) {
+      fs.mkdirSync(path.join(cfg.serverRoot, 'handoff', spool, sub), { recursive: true });
+    }
+  }
+  fs.mkdirSync(serverPullDir(cfg), { recursive: true });
+}
+
+async function pushLocalHandoffPaths(cfg, relPaths) {
+  const existing = [...new Set((relPaths || []).map(normalizeRelativePath))]
+    .filter((rel) => fs.existsSync(localPath(cfg, rel)));
+  if (!existing.length) return { files: [] };
+  const stamp = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  const archive = path.join(os.tmpdir(), `dsh-vg-handoff-${stamp}.tar.gz`);
+  const remoteArchive = `/tmp/dsh-vg-handoff-${stamp}.tar.gz`;
+  try {
+    buildLocalArchive(cfg, archive, existing);
+    const localHash = await sha256File(archive);
+    scp(cfg.server, archive, remoteArchive);
+    const remoteHash = ssh(cfg.server, `sha256sum ${shellQuote(remoteArchive)}`).trim().split(/\s+/)[0];
+    if (remoteHash !== localHash) throw new Error('handoff archive hash mismatch after upload');
+    const remoteHandoff = path.posix.join(cfg.serverRoot, 'handoff');
+    ssh(cfg.server, `sudo -n tar -xzf ${shellQuote(remoteArchive)} -C ${shellQuote(cfg.serverRoot)} && sudo -n chown -R deepseekharness:deepseekharness ${shellQuote(remoteHandoff)}`);
+    return { files: existing };
+  } finally {
+    try { fs.rmSync(archive, { force: true }); } catch {}
+    try { ssh(cfg.server, `sudo -n rm -f ${shellQuote(remoteArchive)}`); } catch {}
+  }
+}
+
+async function remoteExistingHandoffPaths(cfg, relPaths) {
+  const payload = JSON.stringify({
+    root: cfg.serverRoot,
+    paths: (relPaths || []).map(normalizeRelativePath),
+  });
+  const script = `import os, json
+CONFIG = json.loads(${JSON.stringify(payload)})
+root = CONFIG["root"]
+out = []
+for rel in CONFIG["paths"]:
+    rel = str(rel).strip("/")
+    if not rel:
+        continue
+    target = os.path.join(root, *rel.split("/"))
+    if os.path.exists(target):
+        out.append(rel)
+print(json.dumps(out, ensure_ascii=False))
+`;
+  const raw = await sshWithInput(cfg.server, 'sudo -n python3 -', script);
+  try {
+    const parsed = JSON.parse(raw.trim() || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (error) {
+    throw new Error(`invalid remote handoff path list: ${String(error?.message || error)}`);
+  }
+}
+
+async function pullRemoteHandoffPaths(cfg, relPaths) {
+  const existing = await remoteExistingHandoffPaths(cfg, relPaths);
+  if (!existing.length) throw new Error('remote handoff files were not found');
+  await streamRemoteTar(cfg, existing);
+  return existing;
+}
+
+async function runRemotePython(cfg, script) {
+  // Run signal helpers as the DSH service user so acknowledgement files and
+  // temporary files stay writable by the server plugin's cleanup pass.
+  const raw = await sshWithInput(cfg.server, 'sudo -n -u deepseekharness python3 -', script);
+  const text = raw.trim();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    throw new Error(`invalid remote helper output: ${text.slice(0, 200)}`);
+  }
+}
+
+async function listPullSignalsRemote(cfg) {
+  const payload = JSON.stringify({ pullDir: path.posix.join(cfg.serverRoot, '.dsh-sync', 'pull') });
+  const script = `import os, json
+CONFIG = json.loads(${JSON.stringify(payload)})
+pull = CONFIG["pullDir"]
+out = []
+if os.path.isdir(pull):
+    for name in sorted(os.listdir(pull)):
+        if not name.endswith(".json") or name.endswith(".ack.json"):
+            continue
+        signal_id = name[:-5]
+        try:
+            with open(os.path.join(pull, name), "r", encoding="utf-8") as f:
+                signal = json.load(f)
+        except Exception:
+            continue
+        ack = None
+        ack_path = os.path.join(pull, signal_id + ".ack.json")
+        if os.path.isfile(ack_path):
+            try:
+                with open(ack_path, "r", encoding="utf-8") as f:
+                    ack = json.load(f)
+            except Exception:
+                ack = {}
+        out.append({"signalId": signal_id, "signal": signal, "ack": ack})
+print(json.dumps(out, ensure_ascii=False))
+`;
+  const result = await runRemotePython(cfg, script);
+  return Array.isArray(result) ? result : [];
+}
+
+async function claimPullSignalRemote(cfg, signalId) {
+  const payload = JSON.stringify({
+    pullDir: path.posix.join(cfg.serverRoot, '.dsh-sync', 'pull'),
+    signalId: String(signalId),
+    leaseMinutes: cfg.handoffAckLeaseMinutes,
+  });
+  const script = `import os, json, time, datetime
+CONFIG = json.loads(${JSON.stringify(payload)})
+pull = CONFIG["pullDir"]
+sid = CONFIG["signalId"]
+lease_ms = int(CONFIG["leaseMinutes"]) * 60000
+now_ms = int(time.time() * 1000)
+def iso(ms):
+    base = datetime.datetime.fromtimestamp(ms / 1000.0, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.")
+    return base + ("%03d" % (int(ms) % 1000)) + "Z"
+def parse_ms(value):
+    try:
+        return datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp() * 1000
+    except Exception:
+        return 0
+signal_path = os.path.join(pull, sid + ".json")
+ack_path = os.path.join(pull, sid + ".ack.json")
+try:
+    with open(signal_path, "r", encoding="utf-8") as f:
+        signal = json.load(f)
+except Exception:
+    print(json.dumps({"claimed": False, "reason": "signal-missing"}))
+    raise SystemExit
+if signal.get("type") != "handoff-pull" or signal.get("to") != "local":
+    print(json.dumps({"claimed": False, "reason": "wrong-direction"}))
+    raise SystemExit
+if parse_ms(signal.get("expiresAt")) <= now_ms:
+    print(json.dumps({"claimed": False, "reason": "expired"}))
+    raise SystemExit
+ack = None
+if os.path.isfile(ack_path):
+    try:
+        with open(ack_path, "r", encoding="utf-8") as f:
+            ack = json.load(f)
+    except Exception:
+        ack = None
+if isinstance(ack, dict) and ack.get("status") == "done":
+    print(json.dumps({"claimed": False, "reason": "already-done"}))
+    raise SystemExit
+if isinstance(ack, dict) and ack.get("status") == "processing":
+    if parse_ms(ack.get("leaseExpiresAt")) > now_ms:
+        print(json.dumps({"claimed": False, "reason": "lease-active"}))
+        raise SystemExit
+attempt = (ack.get("attempt", 0) if isinstance(ack, dict) else 0) + 1
+new_ack = {
+    "version": 1,
+    "signalId": sid,
+    "status": "processing",
+    "worker": "local",
+    "attempt": attempt,
+    "claimedAt": iso(now_ms),
+    "updatedAt": iso(now_ms),
+    "leaseExpiresAt": iso(now_ms + lease_ms),
+}
+tmp = ack_path + ".tmp-" + str(os.getpid())
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(new_ack, f, ensure_ascii=False, indent=2)
+os.replace(tmp, ack_path)
+print(json.dumps({"claimed": True, "signal": signal, "ack": new_ack}, ensure_ascii=False))
+`;
+  return await runRemotePython(cfg, script);
+}
+
+async function ackPullSignalRemote(cfg, signalId, ack) {
+  const payload = JSON.stringify({
+    pullDir: path.posix.join(cfg.serverRoot, '.dsh-sync', 'pull'),
+    signalId: String(signalId),
+    ack,
+  });
+  const script = `import os, json
+CONFIG = json.loads(${JSON.stringify(payload)})
+pull = CONFIG["pullDir"]
+sid = CONFIG["signalId"]
+ack_path = os.path.join(pull, sid + ".ack.json")
+current = {}
+if os.path.isfile(ack_path):
+    try:
+        with open(ack_path, "r", encoding="utf-8") as f:
+            current = json.load(f)
+    except Exception:
+        current = {}
+new_ack = dict(current) if isinstance(current, dict) else {}
+new_ack.update(CONFIG["ack"])
+new_ack.setdefault("version", 1)
+new_ack.setdefault("signalId", sid)
+tmp = ack_path + ".tmp-" + str(os.getpid())
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(new_ack, f, ensure_ascii=False, indent=2)
+os.replace(tmp, ack_path)
+print(json.dumps(new_ack, ensure_ascii=False))
+`;
+  return await runRemotePython(cfg, script);
+}
+
+function writeServerPullSignal(cfg, { kind, spool, taskId, paths }) {
+  const pullDir = serverPullDir(cfg);
+  fs.mkdirSync(pullDir, { recursive: true });
+  const signal = buildPullSignal({
+    kind,
+    spool,
+    taskId,
+    paths,
+    ttlMinutes: cfg.handoffSignalTtlMinutes,
+  });
+  writeJsonAtomic(pullSignalFile(pullDir, signal.signalId), signal);
+  try { prunePullSignals(pullDir, { retentionDays: cfg.handoffSignalRetentionDays }); } catch {}
+  return signal;
+}
+
+function writeServerResultSignal(cfg, payload) {
+  const taskId = payload?.taskId ?? payload?.task?.taskId;
+  if (!taskId) return null;
+  const spool = 'local-to-server';
+  const paths = [stateRelPath(spool, taskId)];
+  const resultDir = resultRelDir(spool, taskId);
+  if (fs.existsSync(serverPath(cfg, resultDir))) paths.push(resultDir);
+  paths.push(...artifactPathsForResult(cfg, payload?.result, 'server'));
+  const uniquePaths = [...new Set(paths)];
+  const signal = writeServerPullSignal(cfg, {
+    kind: 'result-available',
+    spool,
+    taskId,
+    paths: uniquePaths,
+  });
+  log('handoff result signal', taskId, payload.status, signal.signalId);
+  return signal;
+}
+
+function ensureServerSignals(cfg) {
+  const pullDir = serverPullDir(cfg);
+  const existing = readPullSignals(pullDir);
+  const signaled = new Set(existing.map(({ signal }) => signal?.taskId).filter(Boolean));
+  const inboundDir = serverPath(cfg, spoolRoot('local-to-server'));
+  for (const taskId of listTaskIds(inboundDir)) {
+    const state = readStateFile(inboundDir, taskId);
+    if (!state) continue;
+    if (!['done', 'needs_review', 'failed', 'blocked', 'awaiting_manual'].includes(state.status)) continue;
+    if (signaled.has(taskId)) continue;
+    const paths = [stateRelPath('local-to-server', taskId)];
+    const resultDir = resultRelDir('local-to-server', taskId);
+    if (fs.existsSync(serverPath(cfg, resultDir))) paths.push(resultDir);
+    const result = readResultFile(inboundDir, taskId, state.resultDir, cfg.serverRoot);
+    paths.push(...artifactPathsForResult(cfg, result, 'server'));
+    writeServerPullSignal(cfg, { kind: 'result-available', spool: 'local-to-server', taskId, paths });
+    signaled.add(taskId);
+  }
+  const outboundDir = serverPath(cfg, spoolRoot('server-to-local'));
+  for (const taskId of listTaskIds(outboundDir)) {
+    if (signaled.has(taskId)) continue;
+    const paths = [taskRelPath('server-to-local', taskId)];
+    const attachments = attachmentsRelDir('server-to-local', taskId);
+    if (fs.existsSync(serverPath(cfg, attachments))) paths.push(attachments);
+    writeServerPullSignal(cfg, { kind: 'task-available', spool: 'server-to-local', taskId, paths });
+    signaled.add(taskId);
+  }
+}
+
+function resendServerSignal(cfg, taskId) {
+  const found = findHandoffTask(cfg.serverRoot, taskId);
+  if (!found) throw new Error(`task not found: ${taskId}`);
+  const id = found.task.taskId;
+  if (found.spool === 'server-to-local') {
+    const paths = [taskRelPath('server-to-local', id)];
+    const attachments = attachmentsRelDir('server-to-local', id);
+    if (fs.existsSync(serverPath(cfg, attachments))) paths.push(attachments);
+    return writeServerPullSignal(cfg, {
+      kind: 'task-available',
+      spool: 'server-to-local',
+      taskId: id,
+      paths,
+    });
+  }
+  if (!found.state) throw new Error(`task has no state yet: ${id}`);
+  const paths = [stateRelPath('local-to-server', id)];
+  const resultDir = resultRelDir('local-to-server', id);
+  if (fs.existsSync(serverPath(cfg, resultDir))) paths.push(resultDir);
+  paths.push(...artifactPathsForResult(cfg, found.result, 'server'));
+  return writeServerPullSignal(cfg, {
+    kind: 'result-available',
+    spool: 'local-to-server',
+    taskId: id,
+    paths: [...new Set(paths)],
+  });
+}
+
+function makeLocalHandoffTransport(cfg) {
+  return {
+    listSignals: () => listPullSignalsRemote(cfg),
+    claimSignal: (signalId) => claimPullSignalRemote(cfg, signalId),
+    ackSignal: (signalId, ack) => ackPullSignalRemote(cfg, signalId, ack),
+    pullPaths: (paths) => pullRemoteHandoffPaths(cfg, paths),
+  };
+}
+
+function readDraftTask(root, arg) {
+  const text = String(arg || '').trim().replace(/^["']|["']$/g, '');
+  if (!text) throw new Error('missing task JSON path');
+  const file = isAbsoluteLike(text) ? path.resolve(text) : path.resolve(root, text);
+  if (!fs.existsSync(file)) throw new Error(`task draft not found: ${file}`);
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (error) {
+    throw new Error(`invalid task JSON: ${String(error?.message || error)}`);
+  }
+  return { file, data };
+}
+
+function copyDraftAttachments(draftFile, spoolDir, taskId) {
+  const source = path.join(path.dirname(draftFile), 'attachments');
+  if (!fs.existsSync(source) || !fs.statSync(source).isDirectory()) return false;
+  const target = path.join(spoolDir, 'attachments', taskId);
+  if (fs.existsSync(target)) return false;
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.cpSync(source, target, { recursive: true });
+  return true;
+}
+
+function validateTaskAttachments(cfg, spool, spoolDir, task) {
+  if (!task.attachments?.length) return;
+  const dir = path.join(spoolDir, 'attachments', task.taskId);
+  for (const name of task.attachments) {
+    const rel = normalizeRelativePath(name);
+    const relFromRoot = `${attachmentsRelDir(spool, task.taskId)}/${rel}`;
+    if (isExcluded(relFromRoot, cfg.exclude)) {
+      throw new Error(`task attachment is excluded by the sync policy: ${name}`);
+    }
+    const absolute = path.join(dir, ...rel.split('/'));
+    if (!fs.existsSync(absolute)) throw new Error(`task attachment is missing: ${name}`);
+  }
+}
+
+function createServerOutboundTask(cfg, input, draftFile = null) {
+  const task = prepareTask(input, { spool: 'server-to-local' });
+  const spoolDir = serverPath(cfg, spoolRoot('server-to-local'));
+  const taskFile = path.join(spoolDir, 'tasks', `${task.taskId}.json`);
+  if (fs.existsSync(taskFile)) throw new Error(`task already exists: ${task.taskId}`);
+  const copiedAttachments = draftFile ? copyDraftAttachments(draftFile, spoolDir, task.taskId) : false;
+  const attachmentsDir = path.join(spoolDir, 'attachments', task.taskId);
+  try {
+    validateTaskAttachments(cfg, 'server-to-local', spoolDir, task);
+  } catch (error) {
+    if (copiedAttachments) {
+      try { fs.rmSync(attachmentsDir, { recursive: true, force: true }); } catch {}
+    }
+    throw error;
+  }
+  writeJsonAtomic(taskFile, task);
+  const paths = [taskRelPath('server-to-local', task.taskId)];
+  const attachments = attachmentsRelDir('server-to-local', task.taskId);
+  if (fs.existsSync(attachmentsDir)) paths.push(attachments);
+  let signal;
+  try {
+    signal = writeServerPullSignal(cfg, {
+      kind: 'task-available',
+      spool: 'server-to-local',
+      taskId: task.taskId,
+      paths,
+    });
+  } catch (error) {
+    try { fs.rmSync(taskFile, { force: true }); } catch {}
+    if (copiedAttachments) {
+      try { fs.rmSync(attachmentsDir, { recursive: true, force: true }); } catch {}
+    }
+    throw error;
+  }
+  return { task, signal };
+}
+
+async function createLocalOutboundTask(cfg, input, draftFile = null) {
+  const task = prepareTask(input, { spool: 'local-to-server' });
+  const spoolDir = localPath(cfg, spoolRoot('local-to-server'));
+  const taskFile = path.join(spoolDir, 'tasks', `${task.taskId}.json`);
+  if (fs.existsSync(taskFile)) throw new Error(`task already exists: ${task.taskId}`);
+  const copiedAttachments = draftFile ? copyDraftAttachments(draftFile, spoolDir, task.taskId) : false;
+  const attachmentsDir = path.join(spoolDir, 'attachments', task.taskId);
+  try {
+    validateTaskAttachments(cfg, 'local-to-server', spoolDir, task);
+  } catch (error) {
+    if (copiedAttachments) {
+      try { fs.rmSync(attachmentsDir, { recursive: true, force: true }); } catch {}
+    }
+    throw error;
+  }
+  writeJsonAtomic(taskFile, task);
+  const paths = [taskRelPath('local-to-server', task.taskId)];
+  const attachments = attachmentsRelDir('local-to-server', task.taskId);
+  if (fs.existsSync(attachmentsDir)) paths.push(attachments);
+  try {
+    await pushLocalHandoffPaths(cfg, paths);
+    clearLocalOutbox(cfg, task.taskId);
+  } catch (error) {
+    markLocalOutbox(cfg, task.taskId, String(error?.message || error));
+    throw error;
+  }
+  return { task };
+}
+
+function localOutboxDir(cfg) {
+  return path.join(cfg.localRoot, '.dsh-sync', 'local-outbox');
+}
+
+function markLocalOutbox(cfg, taskId, error) {
+  try {
+    writeJsonAtomic(path.join(localOutboxDir(cfg), `${safeTaskId(taskId)}.json`), {
+      taskId,
+      error: String(error || 'push failed'),
+      updatedAt: new Date().toISOString(),
+    });
+  } catch {}
+}
+
+function clearLocalOutbox(cfg, taskId) {
+  try { fs.rmSync(path.join(localOutboxDir(cfg), `${safeTaskId(taskId)}.json`), { force: true }); } catch {}
+}
+
+async function retryLocalOutbox(cfg) {
+  const dir = localOutboxDir(cfg);
+  if (!fs.existsSync(dir)) return { retried: 0 };
+  let retried = 0;
+  for (const name of fs.readdirSync(dir)) {
+    if (!name.endsWith('.json')) continue;
+    const taskId = name.slice(0, -'.json'.length);
+    retried += 1;
+    try {
+      const spoolDir = localPath(cfg, spoolRoot('local-to-server'));
+      const task = readTaskFile(spoolDir, taskId);
+      if (!task) {
+        clearLocalOutbox(cfg, taskId);
+        continue;
+      }
+      const paths = [taskRelPath('local-to-server', taskId)];
+      const attachments = attachmentsRelDir('local-to-server', taskId);
+      if (fs.existsSync(localPath(cfg, attachments))) paths.push(attachments);
+      await pushLocalHandoffPaths(cfg, paths);
+      clearLocalOutbox(cfg, taskId);
+    } catch (error) {
+      markLocalOutbox(cfg, taskId, String(error?.message || error));
+      log('handoff outbox push failed', taskId, String(error?.message || error));
+    }
+  }
+  return { retried };
+}
+
+function listHandoffEntries(root) {
+  const entries = [];
+  for (const spool of SPOOLS) {
+    const spoolDir = path.join(root, 'handoff', spool);
+    for (const taskId of listTaskIds(spoolDir)) {
+      const task = readTaskFile(spoolDir, taskId);
+      const state = readStateFile(spoolDir, taskId);
+      entries.push({
+        spool,
+        spoolDir,
+        taskId,
+        task: task ?? {
+          taskId,
+          title: '(invalid task JSON)',
+          from: spool === 'local-to-server' ? 'local' : 'server',
+          to: spool === 'local-to-server' ? 'server' : 'local',
+          createdAt: '',
+        },
+        state,
+      });
+    }
+  }
+  return entries.sort((a, b) => String(a.task.createdAt || '').localeCompare(String(b.task.createdAt || '')));
+}
+
+function findHandoffTask(root, taskId) {
+  const id = safeTaskId(taskId);
+  for (const spool of SPOOLS) {
+    const spoolDir = path.join(root, 'handoff', spool);
+    const task = readTaskFile(spoolDir, id);
+    if (!task) continue;
+    const state = readStateFile(spoolDir, id);
+    const result = readResultFile(spoolDir, id, task.resultDir, root);
+    return { spool, spoolDir, task, state, result };
+  }
+  return null;
+}
+
+function collectLocalHandoffOutbox(cfg) {
+  const paths = new Set();
+  const inboundDir = localPath(cfg, spoolRoot('local-to-server'));
+  for (const taskId of listTaskIds(inboundDir)) {
+    paths.add(taskRelPath('local-to-server', taskId));
+    const attachments = attachmentsRelDir('local-to-server', taskId);
+    if (fs.existsSync(localPath(cfg, attachments))) paths.add(attachments);
+  }
+  const outboundDir = localPath(cfg, spoolRoot('server-to-local'));
+  for (const taskId of listTaskIds(outboundDir)) {
+    if (!fs.existsSync(localPath(cfg, stateRelPath('server-to-local', taskId)))) continue;
+    paths.add(stateRelPath('server-to-local', taskId));
+    const resultDir = resultRelDir('server-to-local', taskId);
+    if (fs.existsSync(localPath(cfg, resultDir))) paths.add(resultDir);
+  }
+  return [...paths];
+}
+
+async function pushLocalResultState(cfg, payload) {
+  const taskId = payload?.taskId ?? payload?.task?.taskId;
+  if (!taskId) return;
+  const spool = 'server-to-local';
+  const paths = [stateRelPath(spool, taskId)];
+  const resultDir = resultRelDir(spool, taskId);
+  if (fs.existsSync(localPath(cfg, resultDir))) paths.push(resultDir);
+  let result = payload?.result ?? null;
+  if (!result) {
+    const found = findHandoffTask(cfg.localRoot, taskId);
+    result = found?.result ?? null;
+  }
+  paths.push(...artifactPathsForResult(cfg, result, 'local'));
+  const uniquePaths = [...new Set(paths)];
+  try {
+    await pushLocalHandoffPaths(cfg, uniquePaths);
+    if (payload.state?.pushPending) {
+      updateState(localPath(cfg, spoolRoot(spool)), taskId, { pushPending: false, pushError: null }, Date.now());
+    }
+  } catch (error) {
+    try {
+      updateState(localPath(cfg, spoolRoot(spool)), taskId, {
+        pushPending: true,
+        pushError: String(error?.message || error),
+      }, Date.now());
+    } catch {}
+    throw error;
+  }
+}
+
+async function retryPendingResultPushes(cfg) {
+  const spool = 'server-to-local';
+  const spoolDir = localPath(cfg, spoolRoot(spool));
+  const stateDir = path.join(spoolDir, 'state');
+  if (!fs.existsSync(stateDir)) return { retried: 0 };
+  let retried = 0;
+  for (const name of fs.readdirSync(stateDir)) {
+    if (!name.endsWith('.json')) continue;
+    const taskId = name.slice(0, -'.json'.length);
+    const state = readStateFile(spoolDir, taskId);
+    if (!state?.pushPending) continue;
+    retried += 1;
+    try {
+      await pushLocalResultState(cfg, { taskId, state });
+    } catch (error) {
+      log('handoff pending push failed', taskId, String(error?.message || error));
+    }
+  }
+  return { retried };
+}
+
+function formatHandoffResult(result) {
+  if (!result) return 'no result yet';
+  const lines = [`result: ${result.status}`, `summary: ${result.summary || '(empty)'}`];
+  if (result.artifacts?.length) {
+    lines.push('artifacts:');
+    for (const artifact of result.artifacts) {
+      lines.push(`  - ${artifact.path}${artifact.sha256 ? ` sha256=${artifact.sha256}` : ''}${artifact.bytes !== undefined ? ` bytes=${artifact.bytes}` : ''}${artifact.exists === false ? ' [missing]' : ''}`);
+    }
+  }
+  if (result.verification?.length) {
+    lines.push('verification:');
+    for (const item of result.verification) lines.push(`  - ${item}`);
+  }
+  if (result.error) lines.push(`error: ${result.error}`);
+  return lines.join('\n');
+}
+
+function installHandoffCleanup(ctx, cfg, root, log) {
+  const days = Number(cfg.handoffRetentionDays ?? 30);
+  const minutes = Number(cfg.handoffCleanupIntervalMinutes ?? 60);
+  if (!(days > 0) || !(minutes > 0)) return;
+  const run = (reason) => {
+    try {
+      const removed = pruneHandoffSpools(root, { retentionDays: days });
+      if (removed.length) log('handoff retention', reason, `removed ${removed.length} entries`);
+    } catch (error) {
+      log('handoff retention failed', reason, String(error?.message || error));
+    }
+  };
+  const start = setTimeout(() => run('startup'), 15000);
+  const interval = setInterval(() => run('interval'), minutes * 60 * 1000);
+  if (start.unref) start.unref();
+  if (interval.unref) interval.unref();
+  if (ctx.effect) {
+    ctx.effect(() => () => {
+      clearTimeout(start);
+      clearInterval(interval);
+    });
+  }
+}
+
+function handoffUsage(role) {
+  const common = [
+    '/handoff send <task.json>',
+    '/handoff list',
+    '/handoff status <taskId>',
+    '/handoff result <taskId>',
+    '/handoff run <taskId>',
+    '/handoff retry <taskId>',
+  ];
+  if (role === 'local') return [...common, '/handoff pull', '/handoff push'].join('\n');
+  return [...common, '/handoff resend <taskId>', '/handoff prune-signals'].join('\n');
+}
+
+function stripQuotes(value) {
+  return String(value || '').trim().replace(/^["']|["']$/g, '');
+}
+
+export async function handleLocalHandoffCommand({ cfg, handoff, invocation, log }) {
+  const raw = String(invocation?.rawInput ?? '').trim();
+  const [actionRaw, ...rest] = raw.split(/\s+/);
+  const action = (actionRaw || 'list').toLowerCase();
+  const arg = stripQuotes(rest.join(' ').trim());
+  try {
+    if (action === 'send') {
+      if (!handoff) throw new Error('handoff is disabled (set handoffEnabled: true)');
+      const { file, data } = readDraftTask(cfg.localRoot, arg);
+      const { task } = await createLocalOutboundTask(cfg, data, file);
+      return {
+        kind: 'success',
+        text: `handoff task sent: ${task.taskId}\nDirection: ${task.from} -> ${task.to}\nTitle: ${task.title}\nAuto execute: ${task.autoExecute ? 'yes' : 'no'}\nApproval: ${task.requiresApproval ? `approved by ${task.approval?.approvedBy || task.from}` : 'not required'}\nThe server plugin will claim and execute it automatically.`,
+      };
+    }
+    if (action === 'list') {
+      const entries = listHandoffEntries(cfg.localRoot);
+      return { kind: 'success', text: entries.length ? `handoff tasks (${entries.length}):\n${formatTaskList(entries)}` : 'no handoff tasks' };
+    }
+    if (action === 'status') {
+      if (!arg) {
+        const entries = listHandoffEntries(cfg.localRoot);
+        return { kind: 'success', text: entries.length ? `handoff tasks (${entries.length}):\n${formatTaskList(entries)}` : 'no handoff tasks' };
+      }
+      const found = findHandoffTask(cfg.localRoot, arg);
+      if (!found) throw new Error(`task not found: ${arg}`);
+      return { kind: 'success', text: formatTaskStatus(found.task, found.state, found.result) };
+    }
+    if (action === 'result') {
+      if (!arg) throw new Error('Usage: /handoff result <taskId>');
+      const found = findHandoffTask(cfg.localRoot, arg);
+      if (!found) throw new Error(`task not found: ${arg}`);
+      return { kind: 'success', text: formatHandoffResult(found.result) };
+    }
+    if (action === 'run' || action === 'retry') {
+      if (!handoff?.executor) throw new Error('handoff executor is unavailable');
+      if (!arg) throw new Error(`Usage: /handoff ${action} <taskId>`);
+      const started = await handoff.executor.runTask(arg, { force: true });
+      return { kind: 'success', text: `handoff task started: ${started.task.taskId}\nsession: ${started.sessionId || '(pending)'}\nThe task session is dedicated to this task and does not overwrite the main synchronized session.` };
+    }
+    if (action === 'pull') {
+      if (!handoff?.poller) throw new Error('handoff poller is unavailable');
+      const result = await handoff.poller.pollOnce('manual');
+      return { kind: 'success', text: `handoff poll complete\nsignals: ${result.signals ?? 0}\nprocessed: ${result.results?.length ?? 0}${result.error ? `\nerror: ${result.error}` : ''}` };
+    }
+    if (action === 'push') {
+      if (!handoff) throw new Error('handoff is disabled (set handoffEnabled: true)');
+      const files = collectLocalHandoffOutbox(cfg);
+      const pushed = await pushLocalHandoffPaths(cfg, files);
+      await retryLocalOutbox(cfg);
+      await retryPendingResultPushes(cfg);
+      return { kind: 'success', text: `handoff outbox pushed\nfiles: ${pushed.files.length}` };
+    }
+    return { kind: 'error', text: `Usage:\n${handoffUsage('local')}` };
+  } catch (error) {
+    return { kind: 'error', text: `handoff failed: ${String(error?.message || error)}` };
+  }
+}
+
+export async function handleServerHandoffCommand({ cfg, handoff, invocation, log }) {
+  const raw = String(invocation?.rawInput ?? '').trim();
+  const [actionRaw, ...rest] = raw.split(/\s+/);
+  const action = (actionRaw || 'list').toLowerCase();
+  const arg = stripQuotes(rest.join(' ').trim());
+  try {
+    if (action === 'send') {
+      if (!handoff) throw new Error('handoff is disabled (set handoffEnabled: true)');
+      const { file, data } = readDraftTask(cfg.serverRoot, arg);
+      const { task, signal } = createServerOutboundTask(cfg, data, file);
+      return {
+        kind: 'success',
+        text: `handoff task created: ${task.taskId}\nDirection: ${task.from} -> ${task.to}\nTitle: ${task.title}\nAuto execute: ${task.autoExecute ? 'yes' : 'no'}\nApproval: ${task.requiresApproval ? `approved by ${task.approval?.approvedBy || task.from}` : 'not required'}\nPull signal: ${signal.signalId}\nThe local plugin will pull the task and execute it automatically.`,
+      };
+    }
+    if (action === 'list') {
+      const entries = listHandoffEntries(cfg.serverRoot);
+      return { kind: 'success', text: entries.length ? `handoff tasks (${entries.length}):\n${formatTaskList(entries)}` : 'no handoff tasks' };
+    }
+    if (action === 'status') {
+      if (!arg) {
+        const entries = listHandoffEntries(cfg.serverRoot);
+        return { kind: 'success', text: entries.length ? `handoff tasks (${entries.length}):\n${formatTaskList(entries)}` : 'no handoff tasks' };
+      }
+      const found = findHandoffTask(cfg.serverRoot, arg);
+      if (!found) throw new Error(`task not found: ${arg}`);
+      return { kind: 'success', text: formatTaskStatus(found.task, found.state, found.result) };
+    }
+    if (action === 'result') {
+      if (!arg) throw new Error('Usage: /handoff result <taskId>');
+      const found = findHandoffTask(cfg.serverRoot, arg);
+      if (!found) throw new Error(`task not found: ${arg}`);
+      return { kind: 'success', text: formatHandoffResult(found.result) };
+    }
+    if (action === 'run' || action === 'retry') {
+      if (!handoff?.executor) throw new Error('handoff executor is unavailable');
+      if (!arg) throw new Error(`Usage: /handoff ${action} <taskId>`);
+      const started = await handoff.executor.runTask(arg, { force: true });
+      return { kind: 'success', text: `handoff task started: ${started.task.taskId}\nsession: ${started.sessionId || '(pending)'}\nThe task session is dedicated to this task and does not overwrite the main synchronized session.` };
+    }
+    if (action === 'resend') {
+      if (!arg) throw new Error('Usage: /handoff resend <taskId>');
+      const signal = resendServerSignal(cfg, arg);
+      return { kind: 'success', text: `handoff pull signal resent: ${signal.signalId}\ntask: ${signal.taskId}\nThe local plugin will pull it on its next poll.` };
+    }
+    if (action === 'prune-signals') {
+      const removed = prunePullSignals(serverPullDir(cfg), { retentionDays: cfg.handoffSignalRetentionDays });
+      return { kind: 'success', text: `handoff signals pruned: ${removed.length}` };
+    }
+    return { kind: 'error', text: `Usage:\n${handoffUsage('server')}` };
+  } catch (error) {
+    return { kind: 'error', text: `handoff failed: ${String(error?.message || error)}` };
+  }
+}
+
+function installLocalHandoff(ctx, cfg, log) {
+  if (!cfg.handoffEnabled) return null;
+  ensureLocalHandoffDirs(cfg);
+  const executor = installHandoffExecutor({
+    ctx,
+    cfg,
+    spool: 'server-to-local',
+    worker: 'local',
+    workspaceId: cfg.localWorkspaceId,
+    workspaceRoot: cfg.localRoot,
+    log,
+    onTaskFinished: (payload) => pushLocalResultState(cfg, payload),
+  });
+  try {
+    const poller = installHandoffPoller({
+      ctx,
+      cfg,
+      transport: makeLocalHandoffTransport(cfg),
+      executor,
+      log,
+      retryPending: async () => {
+        await retryPendingResultPushes(cfg);
+        await retryLocalOutbox(cfg);
+      },
+      onResultPulled: async ({ signal }) => {
+        log('handoff result pulled', signal.taskId, signal.spool);
+      },
+    });
+    installHandoffCleanup(ctx, cfg, cfg.localRoot, log);
+    return { executor, poller };
+  } catch (error) {
+    executor.dispose();
+    throw error;
+  }
+}
+
+function installServerHandoff(ctx, cfg, log) {
+  if (!cfg.handoffEnabled) return null;
+  ensureServerHandoffDirs(cfg);
+  const executor = installHandoffExecutor({
+    ctx,
+    cfg,
+    spool: 'local-to-server',
+    worker: 'server',
+    workspaceId: cfg.serverWorkspaceId,
+    workspaceRoot: cfg.serverRoot,
+    log,
+    onTaskFinished: (payload) => writeServerResultSignal(cfg, payload),
+  });
+  const timer = setTimeout(() => {
+    try {
+      ensureServerSignals(cfg);
+    } catch (error) {
+      log('handoff startup signal recovery failed', String(error?.message || error));
+    }
+  }, 2000);
+  const recoveryMinutes = Math.max(0, Number(cfg.handoffSignalRecoveryMinutes ?? 5));
+  const recoveryTimer = recoveryMinutes > 0
+    ? setInterval(() => {
+      try {
+        ensureServerSignals(cfg);
+      } catch (error) {
+        log('handoff signal recovery failed', String(error?.message || error));
+      }
+    }, recoveryMinutes * 60 * 1000)
+    : null;
+  ctx.effect(() => () => {
+    clearTimeout(timer);
+    if (recoveryTimer) clearInterval(recoveryTimer);
+  });
+  installHandoffCleanup(ctx, cfg, cfg.serverRoot, log);
+  return { executor };
+}
+
+function statusLocal(cfg, auto = null, handoff = null) {
   const lines = [];
   lines.push(`plugin: @local/video-generator-sync ${VERSION}`);
   lines.push(`local root: ${cfg.localRoot} (${fs.existsSync(cfg.localRoot) ? 'present' : 'missing'})`);
@@ -358,6 +1238,15 @@ function statusLocal(cfg, auto = null) {
     if (state.lastError) lines.push(`last auto sync error: ${state.lastError}`);
   } else {
     lines.push('auto sync: disabled');
+  }
+  if (handoff) {
+    const executor = handoff.executor.getState();
+    const poller = handoff.poller.getState();
+    lines.push(`handoff: enabled (inbound active=${executor.active}, poll=${poller.polling}, lastPoll=${poller.lastPollAt || 'never'})`);
+    if (poller.lastError) lines.push(`handoff poll error: ${poller.lastError}`);
+    if (executor.lastError) lines.push(`handoff executor error: ${executor.lastError}`);
+  } else {
+    lines.push('handoff: disabled');
   }
   try {
     const lockPath = path.posix.join(path.posix.dirname(remoteSessionFile(cfg)), 'session.lock');
@@ -387,6 +1276,12 @@ function applyLocal(ctx, cfg) {
   if (cfg.autoSync) {
     auto = installAutoSync(ctx, cfg, () => gate.run(() => syncToServer(ctx, cfg)), log);
   }
+  let handoff = null;
+  try {
+    handoff = installLocalHandoff(ctx, cfg, log);
+  } catch (error) {
+    log('handoff initialization failed', String(error?.message || error));
+  }
   ctx.effect(() => ctx.commands.register({
     name: 'video-sync',
     description: 'Sync VideoGenerator workspace and session between local DSH and the server',
@@ -402,12 +1297,18 @@ function applyLocal(ctx, cfg) {
           const result = await gate.run(() => syncFromServer(ctx, cfg));
           return result.kind === 'skipped' ? { kind: 'error', text: result.text } : result;
         }
-        if (action === 'status') return { kind: 'success', text: statusLocal(cfg, auto) };
+        if (action === 'status') return { kind: 'success', text: statusLocal(cfg, auto, handoff) };
         return { kind: 'error', text: 'Usage: /video-sync [to-server|from-server|status]' };
       } catch (error) {
         return { kind: 'error', text: `video-sync failed: ${String(error?.message || error)}` };
       }
     },
+  }));
+  ctx.effect(() => ctx.commands.register({
+    name: 'handoff',
+    description: 'Send, inspect, and execute tasks handed off between local DSH and the server',
+    input: { hint: '[send|list|status|result|run|retry|pull|push]' },
+    handler: async (invocation) => handleLocalHandoffCommand({ cfg, handoff, invocation, log }),
   }));
 }
 
@@ -421,6 +1322,12 @@ function applyServer(ctx, cfg) {
   const registry = ctx.get?.('workspaceRegistry');
   if (!registry) throw new Error('workspaceRegistry service is unavailable on this server profile');
   installSessionRetention(ctx, cfg, registry, log);
+  let handoff = null;
+  try {
+    handoff = installServerHandoff(ctx, cfg, log);
+  } catch (error) {
+    log('handoff initialization failed', String(error?.message || error));
+  }
   const triggerPath = path.posix.join(cfg.serverRoot, '.dsh-sync', 'attach.json');
   const ackPath = path.posix.join(cfg.serverRoot, '.dsh-sync', 'attach-result.json');
   try { fs.mkdirSync(path.dirname(triggerPath), { recursive: true }); } catch {}
@@ -473,7 +1380,11 @@ function applyServer(ctx, cfg) {
           const retention = cfg.sessionRetentionEnabled
             ? `enabled (keep ${cfg.sessionRetentionDays} days / newest ${cfg.sessionRetentionKeep}, interval ${cfg.sessionRetentionIntervalHours}h)`
             : 'disabled';
-          return { kind: 'success', text: `plugin: @local/video-generator-sync ${VERSION}\nworkspace: ${ws?.title || cfg.serverWorkspaceId}\nsession: ${cfg.sessionId}\nattached: ${ws?.sessionIds?.includes(cfg.sessionId) ? 'yes' : 'no'}\nserver root: ${cfg.serverRoot}\nsession retention: ${retention}` };
+          const handoffState = handoff?.executor?.getState();
+          const handoffText = handoffState
+            ? `enabled (active=${handoffState.active}, autoApproveTools=${handoffState.autoApproveTools}, preset=${cfg.handoffTaskPermissionPreset || 'default'})`
+            : 'disabled';
+          return { kind: 'success', text: `plugin: @local/video-generator-sync ${VERSION}\nworkspace: ${ws?.title || cfg.serverWorkspaceId}\nsession: ${cfg.sessionId}\nattached: ${ws?.sessionIds?.includes(cfg.sessionId) ? 'yes' : 'no'}\nserver root: ${cfg.serverRoot}\nsession retention: ${retention}\nhandoff: ${handoffText}` };
         }
         if (action === 'prune' || action === 'prune-dry') {
           const report = await runSessionRetention({
@@ -489,6 +1400,12 @@ function applyServer(ctx, cfg) {
         return { kind: 'error', text: `video-sync failed: ${String(error?.message || error)}` };
       }
     },
+  }));
+  ctx.effect(() => ctx.commands.register({
+    name: 'handoff',
+    description: 'Send, inspect, and execute tasks handed off between the server and local DSH',
+    input: { hint: '[send|list|status|result|run|retry|resend|prune-signals]' },
+    handler: async (invocation) => handleServerHandoffCommand({ cfg, handoff, invocation, log }),
   }));
 }
 

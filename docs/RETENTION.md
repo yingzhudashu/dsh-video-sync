@@ -60,21 +60,47 @@
 | `sessionRetentionBackupDir` | `/srv/deepseekharness-state/backups/session-retention` | 备份目录 |
 | `sessionRetentionStartDelayMs` | `60000` | 启动后首次执行延迟 |
 
+## Handoff 任务记录保留
+
+从 v1.5.0 起，任务流转也会产生持久文件，需要一并清理：
+
+- 每个 spool 的 `tasks/`、`state/`、`results/`、`attachments/` 默认保留 **30 天**；
+- 只清理终态（`done`、`needs_review`、`failed`、`blocked`、`canceled`、`expired`）或 `awaiting_manual` 且超过保留期的任务记录；
+- `pending`、`claimed`、`running` 的任务永不清理；
+- 清理范围包括任务书、state、结果和附件；工作区中的项目产物不在此范围；
+- 拉取信号和 ack 默认保留 **7 天**；信号本身默认 7 天过期；
+- 服务器启动后 15 秒执行一次清理，之后每 60 分钟执行一次；
+- 任务专用会话本身由上面的会话保留策略管理（默认 30 天 + 最近 20 个，保护 live/pinned/archived/目标会话）。
+
+相关配置：
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `handoffRetentionDays` | `30` | 终态任务记录保留天数；0 表示不清理 |
+| `handoffCleanupIntervalMinutes` | `60` | handoff 清理间隔（分钟） |
+| `handoffSignalRetentionDays` | `7` | 信号和 ack 保留天数 |
+| `handoffSignalTtlMinutes` | `10080` | 信号有效期（7 天） |
+| `handoffSignalRecoveryMinutes` | `5` | 服务器补写缺失信号的间隔 |
+
 ## 手动命令（服务器端）
 
 ```text
 /video-sync status
 /video-sync prune-dry
 /video-sync prune
+
+/handoff prune-signals
 ```
 
 - `prune-dry`：只列出符合清理条件的会话，不删除、不备份；
 - `prune`：立即执行一次清理（仍遵守 live/pinned/archived/目标/最近 N 个保护）；
 - `status`：显示 retention 是否启用、保留天数/数量与执行间隔。
+- `/handoff prune-signals`：立即按 `handoffSignalRetentionDays` 清理旧信号和 ack。
 
 ## 当前结果
 
 - 当前 4 个会话的最新修改时间均在 2026-12-31 至 2027-01-01，全部在 30 天窗口内；
+- 2027-01-01 15:00 左右的冒烟测试在服务器新增了 2 个任务专用会话（`session-59330f81-9c91-4305-a631-5454421de4d8`、`session-26514fdc-ab93-41ed-ae51-2d7ffbdb59b4`），本地新增了 1 个任务会话（`session-3d9f199d-8fb5-4ed1-b75b-257bdfd4e702`）；它们都在 30 天窗口内，且属于任务审计记录，暂不清理；
 - 因此本次审计**没有符合条件的旧会话，未删除任何会话**；
 - 已建立自动策略，后续超过 30 天且未被保护/固定/归档的会话会按上述规则清理。
 
@@ -83,6 +109,7 @@
 - `projects/` 下的项目素材、视频、审阅记录：属于用户工作数据，不随会话清理删除；
 - `tmp/` 下当前审阅/事务产物：属于工作区文件，需要单独制定保留策略；
 - `/var/backups`、`/srv/backups`、journal、apt/snap 等非 DSH 数据：未纳入本策略；
+- `handoff-smoke/`、`handoff-smoke-local/` 等工作区产物，以及 `projects/` 下的任务产物：属于项目文件，不随 handoff 记录清理；
 - 搜索索引缓存：DSH 的 session-search 会对不存在的会话做 absent 清理；本策略不直接删除 SQLite 文件。
 
 如需进一步释放磁盘，建议按“先审计、后备份、再删除”的顺序单独处理：

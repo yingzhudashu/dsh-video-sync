@@ -50,9 +50,10 @@ test('plugin manifest version matches the runtime version', () => {
 test('local mode registers the slash command and validates usage', async () => {
   const { ctx, commands, disposers } = makeCtx({ agents: { get: () => undefined } });
   try {
-    apply(ctx, { mode: 'local' });
+    apply(ctx, { mode: 'local', handoffEnabled: false });
     const command = commands.get('video-sync');
     assert.ok(command);
+    assert.ok(commands.get('handoff'));
     const result = await command.handler({ rawInput: 'bogus', agent: {}, attachments: [] });
     assert.equal(result.kind, 'error');
     assert.match(result.text, /Usage: \/video-sync/);
@@ -64,7 +65,7 @@ test('local mode registers the slash command and validates usage', async () => {
 test('autoSync installs the session and persistence listeners', async () => {
   const { ctx, handlers, disposers } = makeCtx({ agents: { get: () => undefined } });
   try {
-    apply(ctx, { mode: 'local', autoSync: true, autoSyncIntervalMinutes: 0, autoSyncDebounceMs: 5, autoSyncMinIntervalMs: 0 });
+    apply(ctx, { mode: 'local', autoSync: true, autoSyncIntervalMinutes: 0, autoSyncDebounceMs: 5, autoSyncMinIntervalMs: 0, handoffEnabled: false });
     assert.ok(handlers.get('agent/status')?.size);
     assert.ok(handlers.get('session-persistence/flush')?.size);
     assert.ok(handlers.get('agent/disposed')?.size);
@@ -99,12 +100,13 @@ test('server mode registers the command and attaches a delivered session in-proc
     });
     const command = commands.get('video-sync');
     assert.ok(command);
+    assert.ok(commands.get('handoff'));
     const refreshed = await command.handler({ rawInput: 'refresh', agent: {}, attachments: [] });
     assert.equal(refreshed.kind, 'success');
     assert.deepEqual(workspace.sessionIds, [sessionId]);
     const status = await command.handler({ rawInput: 'status', agent: {}, attachments: [] });
     assert.match(status.text, /attached: yes/);
-    assert.match(status.text, /plugin: @local\/video-generator-sync 1\.4\.0/);
+    assert.match(status.text, /plugin: @local\/video-generator-sync 1\.5\.0/);
   } finally {
     for (const dispose of disposers.reverse()) dispose();
     fs.rmSync(root, { recursive: true, force: true });

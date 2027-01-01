@@ -13,6 +13,9 @@
 | `lib/auto-sync.js` | 可选自动同步：会话 idle / session flush 触发、定时兜底、并发与 running 保护 |
 | `lib/video-route.js` | 鉴权 `/api/video` 路由：Range/HEAD/206/416、分块读取、视频 MIME |
 | `lib/session-retention.js` | 服务器会话保留：扫描、保护规则、备份、通过 workspaceRegistry 删除 |
+| `lib/handoff.js` | 任务书/审批/结果 schema、spool 路径、原子领取与 lease、拉取信号、保留清理 |
+| `lib/handoff-executor.js` | 任务执行器：扫描入站任务、创建任务专用会话、投递提示词、自动放行审批、收集结果 |
+| `lib/handoff-poller.js` | 本地拉取信号轮询：领取信号、拉取文件、ack、触发执行器扫描 |
 | `client.js` | Client 文档预览渲染器：`<video controls>`、`/api/video` URL、本地化文案 |
 | `test/*.test.js` | Node 内置测试运行器的单元测试 |
 
@@ -89,6 +92,51 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 - 会话备份按 `sessionRetentionBackupDays` 清理；
 - 服务器端命令 `prune-dry` / `prune`；策略与当前审计见 `docs/RETENTION.md`。
 
+## 任务流转（Handoff）
+
+### 目录与所有权
+
+- 两个单向 spool：`handoff/local-to-server` 与 `handoff/server-to-local`，每个 spool 有 `tasks/`、`state/`、`results/`、`attachments/`。
+- 任务书由发送方写，state/result 由执行方写；普通工作区同步不包含 `handoff/`，避免双向覆盖。
+- `.dsh-sync/pull/` 只由服务器写信号，本地通过 SSH 读、领取和 ack。
+- `.dsh-sync/local-outbox/` 是本地推送失败的重试标记。
+
+### 审批与自动执行
+
+- 任务默认 `autoExecute: true`；`requiresApproval: false` 直接执行。
+- `requiresApproval: true` 时必须带有效审批记录；接收方只校验记录，不再二次审批。
+- 审批记录接受 `approval: true` 或 `{approved: true, approvedBy, approvedAt, approvalId, note}`；缺少/未批准时执行方写 `blocked`，不创建会话。
+- 审批通过后不设工具白名单；`approval.note`/`scope` 只做审计。
+- 执行器创建任务会话后：
+  - 调用 `permissionPresets.setPreset({sessionId, preset})`（默认 `danger-full-access`）；
+  - 调用 `approval.setPolicy(agent, 'ask')`；
+  - 在 `approval/request` 监听器中只对当前任务会话返回 `allowed-once`，其他会话继续 `next()`；
+  - 任务结束或会话释放后从自动放行集合移除。
+
+### 任务会话
+
+- 通过 `sessionController.create({workspaceId})` 创建，失败时回退 `{cwd: workspaceRoot}`。
+- 会话标题为 `Handoff: <title>`；通过 `sessionController.prompt` 投递任务提示词，传入独立 `AbortSignal`。
+- 提示词包含任务书、工作区、输入、附件、约束、验收项、结果契约，并明确“审批已完成、无需二次审批、可使用全部工具、不要停下来等待用户确认”。
+- 不移动、不覆盖主同步会话；任务会话独立出现在工作区。
+- 完成检测：`agent/status`（running→idle）与 `session/event`（`turn/end`）共同驱动，回合结束后延迟落盘；`blocked` 回合不立即结束，由超时兜底。
+- 超时：取消任务会话并写 `failed`；`agent/disposed` 也会触发收尾。
+- 并发：默认 `handoffMaxConcurrent=2`；同一任务通过 state/lease 和 `activeTaskIds` 双重防重。
+
+### 结果与产物
+
+- `result.json` 由 Agent 写入任务结果目录；插件归一化状态、产物路径和 sessionId。
+- 缺少 `result.json` 时从最后一条 `assistant/message` 提取摘要，生成 `needs_review` 结果。
+- 声明的产物会做存在性检查；缺失时把 `done` 降级为 `needs_review` 并写入 verification。
+- 产物路径（存在、未被 exclude）会加入结果信号/回传路径；大文件留在项目工作区，不复制进 handoff 元数据。
+
+### 拉取信号
+
+- 服务器写 `.dsh-sync/pull/<signalId>.json`；kind 为 `task-available` 或 `result-available`，paths 为工作区相对路径。
+- 本地轮询器通过服务器端 Python 辅助脚本原子领取 ack（processing + lease + attempt），拉取存在的 paths，写 done/failed/expired。
+- 服务器启动后补写缺失信号，之后每 `handoffSignalRecoveryMinutes` 分钟恢复一次；`/handoff resend <taskId>` 可手动重发。
+- 信号/ack 默认保留 7 天；终态任务记录默认保留 30 天，由 `pruneHandoffSpools` 清理。
+
 ## 视频预览
 
 - Host 端 `applyVideoRoute` 在 `ctx.connection.fetch` 注册 `/api/video`，使用 `ctx.fs.resolve/stat/readByteRange` 分块读取；
@@ -112,6 +160,7 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 DSH base profile 启用 HMR 时：
 
 - 插件安装/更新通过 profile 重新组合替换 linked package 的模块，不需要重启 DSH 进程；
+- 如果本地 HMR 没有拾取新模块（例如新命令未出现），在 Plugins 中把插件行禁用再启用即可触发重载，仍不需要重启 DSH；
 - 服务器插件通过 profile manifest/patch 变化触发重新组合；
 - 页面已打开时仍需要刷新才能看到新命令/新会话。
 
@@ -129,6 +178,7 @@ DSH base profile 启用 HMR 时：
 - live 会话拒绝覆盖（由手动集成测试覆盖）；
 - 自动同步：默认关闭、idle 触发、running 跳过、session flush 防抖、定时兜底、skipped 结果、dispose 清理。
 - 会话保留：保护 live/pinned/archived/target/最近 N 个；仅删除超过窗口的会话；备份后删除；投影缓存清理。
+- 任务流转：默认自动执行、发送前审批、缺少审批 blocked、审批后不限制工具、任务会话创建与提示词、结果回退、产物缺失降级、超时取消、lease/重试/幂等、信号领取/ack/过期、handoff 保留清理。
 - 视频路由：MIME、Range 解析、200/206/416、HEAD、缺失/非视频/相对路径；
 - Client 渲染器注册：扩展名、renderer 模式、slot 组件；
 - 路径映射：本地/服务器双向、Markdown/工具/交付路径、空格与锚点、整份会话 frame 改写。
