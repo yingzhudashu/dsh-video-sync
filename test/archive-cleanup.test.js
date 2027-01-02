@@ -40,8 +40,9 @@ function makeEnv({ archived = [] } = {}) {
   };
   const handlers = new Map();
   const disposers = [];
+  const availability = { registry: true };
   const ctx = {
-    get(key) { return key === 'workspaceRegistry' ? registry : undefined; },
+    get(key) { return key === 'workspaceRegistry' && availability.registry ? registry : undefined; },
     on(event, handler) {
       if (!handlers.has(event)) handlers.set(event, new Set());
       handlers.get(event).add(handler);
@@ -97,6 +98,7 @@ function makeEnv({ archived = [] } = {}) {
     clock,
     emit,
     setCleanupResult(result) { cleanupResult = result; },
+    setRegistryAvailable(value) { availability.registry = value; },
     dispose() {
       for (const dispose of disposers.reverse()) dispose();
       fs.rmSync(localRoot, { recursive: true, force: true });
@@ -255,6 +257,33 @@ test('existing archived synced sessions are scheduled when the plugin activates'
     assert.equal(state.sessions['session-unrelated'], undefined);
     assert.deepEqual(resolveSyncSessionIds({ get: (key) => (key === 'workspaceRegistry' ? env.registry : undefined) }, env.cfg), ['session-main', 'session-b']);
     assert.equal(env.cleanup.summary().pending, 1);
+  } finally {
+    env.dispose();
+  }
+});
+
+test('a future cleanup is not cancelled and a due cleanup is deferred while the workspace registry is unavailable', async () => {
+  const env = makeEnv();
+  try {
+    env.emit('workspace/session-archived', { sessionId: 'session-a' });
+    env.setRegistryAvailable(false);
+    await env.cleanup.runOnce();
+    assert.equal(loadCleanupState(env.cfg).sessions['session-a'].state, 'pending');
+    assert.deepEqual(env.cleanupCalls, []);
+
+    env.clock.value += 1441 * 60_000;
+    await env.cleanup.runOnce();
+    const deferred = loadCleanupState(env.cfg).sessions['session-a'];
+    assert.equal(deferred.state, 'pending');
+    assert.match(deferred.lastError, /workspace registry is not ready/);
+    assert.deepEqual(env.cleanupCalls, []);
+
+    env.clock.value += 6000;
+    env.setRegistryAvailable(true);
+    env.registry.archivedSessionIds = ['session-a'];
+    await env.cleanup.runOnce();
+    assert.equal(loadCleanupState(env.cfg).sessions['session-a'].state, 'cleaned');
+    assert.deepEqual(env.cleanupCalls, ['session-a']);
   } finally {
     env.dispose();
   }

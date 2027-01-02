@@ -287,7 +287,7 @@ npm test
 npm run check
 ```
 
-The 119 unit tests cover manifest hashing/diffing, empty-directory handling, non-ASCII incremental archives, session frame/path remapping, incomplete-tail and completed-turn snapshots, end-seed-aware comparison, idle live-session release, workspace session discovery, multi-session config/auto-sync targets, auto-sync triggers/guards/timers/startup/follow-up, archive-cleanup scheduling/tombstones/resync, startup reconciliation, server cleanup markers and trigger guards, video range serving, Client renderer registration, session retention selection/backup/deletion, handoff approval/lease/signal/executor/poller behavior, handoff retention, guarded manual session cleanup and plugin command registration. The GitHub Actions workflow runs the same tests on Node.js 24.
+The 120 unit tests cover manifest hashing/diffing, empty-directory handling, non-ASCII incremental archives, session frame/path remapping, incomplete-tail and completed-turn snapshots, end-seed-aware comparison, idle live-session release, workspace session discovery, multi-session config/auto-sync targets, auto-sync triggers/guards/timers/startup/follow-up, archive-cleanup scheduling/tombstones/resync, startup reconciliation and registry-readiness retries, server cleanup markers and trigger guards, video range serving, Client renderer registration, session retention selection/backup/deletion, handoff approval/lease/signal/executor/poller behavior, handoff retention, guarded manual session cleanup and plugin command registration. The GitHub Actions workflow runs the same tests on Node.js 24.
 
 Manual integration tests against a real server are described in [docs/USAGE.md](docs/USAGE.md#测试).
 

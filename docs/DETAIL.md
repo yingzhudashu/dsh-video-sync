@@ -126,6 +126,7 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 
 - 本地 `installArchiveCleanup` 监听 `workspace/session-archived` / `workspace/session-unarchiving`，把待清理状态保存在 `<localRoot>/.dsh-sync/archive-cleanup.json`；
 - 激活时通过 `workspaceRegistry.archivedSessionIds` 和 `isSyncCandidate` 对账，已有归档的同步会话会补入延迟清理队列；
+- 本地 `applyLocal` 通过 `ctx.inject(['workspaceRegistry'], ...)` 等待异步初始化的注册表就绪后再安装清理；`isSessionArchived` 在注册表不可用/未初始化时返回 `unknown`，到期但注册表未就绪会延后 5 秒重试，避免把启动竞态误判为“已取消归档”；
 - `resolveSyncSessionIds` 会读取该状态，排除 `pending` / `cleaning` / `cleaned` 会话；同时，未开启 `syncArchivedWorkspaceSessions` 时也会排除显式配置的已归档主目标；
 - 延迟到期后，本地通过 `requestServerAction` 写入 `action=cleanup` 的受控 trigger，等待服务器 ack；与 `to-server`/`from-server` 共用同步 gate；
 - 服务器 `cleanupServerSession` 对 running 会话返回 `deferred`，对 idle live 会话先调用 `disposeIdleAgent`，再通过 `workspaceRegistry.deleteSession` 删除并清理投影缓存；

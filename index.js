@@ -1625,15 +1625,24 @@ function applyLocal(ctx, cfg) {
     installSessionCleanup(ctx, cfg, cfg.localRoot, process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), cleanupRegistry, log);
   }
   let archiveCleanup = null;
-  try {
-    archiveCleanup = installArchiveCleanup(ctx, cfg, {
-      gate,
-      cleanupServer: requestServerCleanup,
-      resyncServer: requestServerResync,
-      log,
-    });
-  } catch (error) {
-    log('archive cleanup initialization failed', String(error?.message || error));
+  const installArchiveCleanupWhenReady = (cleanupCtx) => {
+    try {
+      archiveCleanup = installArchiveCleanup(cleanupCtx, cfg, {
+        gate,
+        cleanupServer: requestServerCleanup,
+        resyncServer: requestServerResync,
+        log,
+      });
+    } catch (error) {
+      log('archive cleanup initialization failed', String(error?.message || error));
+    }
+  };
+  if (typeof ctx.inject === 'function') {
+    // WorkspaceRegistry initializes asynchronously; wait for it so startup
+    // reconciliation never mistakes an unloaded archive set for "unarchived".
+    ctx.inject(['workspaceRegistry'], installArchiveCleanupWhenReady);
+  } else {
+    installArchiveCleanupWhenReady(ctx);
   }
   ctx.effect(() => ctx.commands.register({
     name: 'video-sync',
