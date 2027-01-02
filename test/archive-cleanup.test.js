@@ -288,3 +288,28 @@ test('a future cleanup is not cancelled and a due cleanup is deferred while the 
     env.dispose();
   }
 });
+
+test('sync resolution tolerates a workspace registry that is still initializing', () => {
+  const localRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-video-sync-registry-race-'));
+  try {
+    const ctx = {
+      get(key) {
+        if (key !== 'workspaceRegistry') return undefined;
+        return {
+          get() { throw new Error('workspace registry is not initialized'); },
+          get archivedSessionIds() { throw new Error('workspace registry is not initialized'); },
+        };
+      },
+    };
+    const cfg = {
+      localRoot,
+      sessionId: 'session-main',
+      syncSessionIds: ['session-main'],
+      syncWorkspaceSessions: true,
+      localWorkspaceId: 'workspace-local',
+    };
+    assert.deepEqual(resolveSyncSessionIds(ctx, cfg), ['session-main']);
+  } finally {
+    fs.rmSync(localRoot, { recursive: true, force: true });
+  }
+});

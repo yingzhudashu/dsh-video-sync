@@ -286,6 +286,18 @@ function configuredSessionIds(cfg) {
     : [cfg.sessionId];
 }
 
+function currentArchivedSessionIds(ctx) {
+  try {
+    const archived = ctx.get?.('workspaceRegistry')?.archivedSessionIds;
+    if (archived instanceof Set) return new Set(archived);
+    if (Array.isArray(archived)) return new Set(archived);
+  } catch {
+    // WorkspaceRegistry initializes asynchronously; an unready registry must
+    // not make sync resolution throw or look like an empty archive set.
+  }
+  return new Set();
+}
+
 /**
  * Effective local→server session queue: explicit primary/additional sessions
  * plus, when enabled, every non-archived ordinary session accounted by the
@@ -294,7 +306,7 @@ function configuredSessionIds(cfg) {
 export function resolveSyncSessionIds(ctx, cfg) {
   const suppressed = suppressedSessionIds(loadCleanupState(cfg));
   const registry = ctx.get?.('workspaceRegistry');
-  const archived = new Set(registry?.archivedSessionIds ?? []);
+  const archived = currentArchivedSessionIds(ctx);
   const ids = new Set(configuredSessionIds(cfg).filter((sessionId) => (
     !suppressed.has(sessionId)
     && (cfg.syncArchivedWorkspaceSessions === true || !archived.has(sessionId))
