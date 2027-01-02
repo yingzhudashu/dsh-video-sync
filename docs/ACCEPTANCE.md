@@ -241,6 +241,9 @@
   - 使用真实 `installArchiveCleanup` + 真实 SSH/服务器 trigger 自动执行；
   - 自动清理完成后本地状态 `cleaned`，服务器标记存在，`resolveSyncSessionIds` 返回空（清理后不再同步）；
   - `resync` 返回成功，本地归档取消，服务器标记清除，`resolveSyncSessionIds` 恢复包含该会话。
+- 手动清理真实端到端验收（合成会话 `session-e2e-manual-20270102-2308`）：
+  - `cleanupNow` 返回成功，本地状态 `cleaned`，服务器标记存在，同步队列为空；
+  - `resync` 返回成功，服务器标记清除，同步队列恢复包含该会话。
 - 复测后服务器“视频制作”工作区仍为 5 个真实会话，MainPID `3468564`、`NRestarts=0`、active。
 - 单元测试 **121 项通过**；`npm run check` 通过。
 
