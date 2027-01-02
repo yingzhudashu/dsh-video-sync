@@ -112,6 +112,40 @@
 }
 ```
 
+## 本地归档后的延迟清理（v1.10.0）
+
+服务器保留策略不会删除同步工作区中的会话；当本地归档一个同步会话时，使用单独的显式清理流程：
+
+- 本地归档事件 `workspace/session-archived` 会立即把会话从同步队列移除，并写入本地 `<localRoot>/.dsh-sync/archive-cleanup.json`；
+- 待清理记录包含 `reason=archive`、`archivedAt`、`dueAt` 和重试状态；默认等待 `archiveCleanupDelayMinutes: 1440`（24 小时）；
+- 到期后本地插件通过 `.dsh-sync/attach.json` 的受控触发请求服务器删除副本；同一同步 gate 串行化，避免与正在进行的快照替换冲突；
+- 服务器会话 running 时只延后并重试，不打断；idle live 会话先释放再删除；冷会话直接通过 `workspaceRegistry.deleteSession` 删除，并清理投影缓存；
+- 删除成功后服务器写入 `<serverRoot>/.dsh-sync/cleaned-sessions.json`。此后旧的同步触发会被服务器拒绝并清理暂存快照，防止下一次自动同步把副本重新创建；
+- 本地记录转为 `cleaned`，继续从 `resolveSyncSessionIds` 中排除；即使之后取消归档，也不会自动重新上传；
+- 在延迟到期前取消归档会移除待清理记录；清理已完成后需要显式执行 `/video-sync resync <sessionId>` 才能恢复同步；
+- `resync` 先清除服务器标记，再取消本地归档（如需要），最后移除本地清理记录；
+- 服务器自动保留和旧的 `.dsh-sync/delete-session` 保护规则不变；新的 `cleanup` 是删除同步工作区副本的显式入口。
+
+本地手动命令：
+
+```text
+/video-sync cleanup <sessionId>
+/video-sync cleanup list
+/video-sync cleanup cancel <sessionId>
+/video-sync resync <sessionId>
+```
+
+配置项：
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `archiveCleanupEnabled` | `false`（本地 profile 显式开启） | 本地归档后是否自动排队清理服务器副本 |
+| `archiveCleanupDelayMinutes` | `1440` | 归档后延迟多少分钟执行清理；`0` 表示到期立即执行 |
+| `archiveCleanupRetryMinutes` | `60` | 服务器会话运行中或失败后的重试间隔 |
+| `archiveCleanupScanMs` | `60000` | 本地扫描待清理队列的间隔；`0` 关闭定时扫描 |
+
+注意：本地归档清理只删除 DSH 会话副本，不删除工作区中的项目素材、视频和审阅产物。
+
 ## 手动命令（服务器端）
 
 ```text

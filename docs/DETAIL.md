@@ -14,6 +14,8 @@
 | `lib/live-session.js` | 定位并释放空闲 live agent 的 Cordis lifecycle effect；运行中的 agent 不打断 |
 | `lib/video-route.js` | 鉴权 `/api/video` 路由：Range/HEAD/206/416、分块读取、视频 MIME |
 | `lib/session-retention.js` | 服务器会话保留：扫描、保护规则、备份、通过 workspaceRegistry 删除 |
+| `lib/archive-cleanup.js` | 本地归档清理队列：监听归档/取消归档、延迟调度、同步抑制、手动清理与恢复 |
+| `lib/server-cleanup.js` | 服务器会话副本清理：运行中延后、空闲 live 释放、删除、投影缓存清理、已清理标记 |
 | `lib/handoff.js` | 任务书/审批/结果 schema、spool 路径、原子领取与 lease、拉取信号、保留清理 |
 | `lib/handoff-executor.js` | 任务执行器：扫描入站任务、创建任务专用会话、投递提示词、自动放行审批、收集结果 |
 | `lib/handoff-poller.js` | 本地拉取信号轮询：领取信号、拉取文件、ack、触发执行器扫描 |
@@ -81,7 +83,7 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 ### 多会话队列（v1.7.0）
 
 - 配置：主 `sessionId` 加 `additionalSessionIds`；`configOf` 规范化为 `syncSessionIds`（去重、过滤非法 ID、主会话始终在队列中）。
-- 工作区发现（v1.9.0）：`syncWorkspaceSessions: true` 时，`resolveSyncSessionIds` 从 `workspaceRegistry.get(localWorkspaceId)` 读取会话，排除已归档（除非 `syncArchivedWorkspaceSessions: true`）和 subagent，并自动加入队列；`installAutoSync` 通过 `getTargetIds` 回调动态监听新会话。
+- 工作区发现（v1.9.0）：`syncWorkspaceSessions: true` 时，`resolveSyncSessionIds` 从 `workspaceRegistry.get(localWorkspaceId)` 读取会话，排除已归档（除非 `syncArchivedWorkspaceSessions: true`）和 subagent，并自动加入队列；`installAutoSync` 通过 `getTargetIds` 回调动态监听新会话。v1.10.0 起，显式主目标和 `additionalSessionIds` 也受同一归档过滤与清理抑制。
 - 本地 `to-server`：共享文件只同步一次；然后按队列顺序逐个生成会话快照、上传到 `.dsh-sync/session-<nonce>.zstd`、写 trigger、等待 ack；每个 ack 后等待服务器清除 trigger，避免下一会话的 trigger 被误删。
 - 服务器 `processTrigger` 使用 payload 的 `sessionId` 计算 `remoteSessionFile(cfg, sessionId)`，逐个释放/替换/挂载；一个服务器会话 running 只延后该会话，其他会话继续。
 - `from-server`：文件拉取一次；逐个下载冷会话并写回本地；本地 live 的会话跳过；全部 live 时返回 skipped。
@@ -119,6 +121,16 @@ DSH v4 会话文件是多个 zstd frame 拼接的 JSONL 日志：
 - 通过 `workspaceRegistry.deleteSession()` 删除会话持久化并移除工作区引用；随后清理投影缓存；
 - 会话备份按 `sessionRetentionBackupDays` 清理；
 - 服务器端命令 `prune-dry` / `prune`；策略与当前审计见 `docs/RETENTION.md`。
+
+## 归档清理与同步抑制（v1.10.0）
+
+- 本地 `installArchiveCleanup` 监听 `workspace/session-archived` / `workspace/session-unarchiving`，把待清理状态保存在 `<localRoot>/.dsh-sync/archive-cleanup.json`；
+- `resolveSyncSessionIds` 会读取该状态，排除 `pending` / `cleaning` / `cleaned` 会话；同时，未开启 `syncArchivedWorkspaceSessions` 时也会排除显式配置的已归档主目标；
+- 延迟到期后，本地通过 `requestServerAction` 写入 `action=cleanup` 的受控 trigger，等待服务器 ack；与 `to-server`/`from-server` 共用同步 gate；
+- 服务器 `cleanupServerSession` 对 running 会话返回 `deferred`，对 idle live 会话先调用 `disposeIdleAgent`，再通过 `workspaceRegistry.deleteSession` 删除并清理投影缓存；
+- 删除或确认副本不存在后，服务器写入 `<serverRoot>/.dsh-sync/cleaned-sessions.json`；`processTrigger` 对已标记会话拒绝 replace/attach，并清理暂存快照；
+- 本地 `resync` 发送 `action=resync` 清除服务器标记，必要时调用 `workspaceRegistry.unarchiveSession`，然后移除本地抑制记录；
+- 手动命令 `/video-sync cleanup <sessionId>` 立即入队并执行；`cleanup list` / `cleanup cancel` 管理队列；`cleanup` 失败或服务器 busy 时保留重试状态。
 
 ## 任务流转（Handoff）
 

@@ -94,6 +94,10 @@ C:\Users\<you>\Documents\dsh-video-sync
       - session-...
     syncWorkspaceSessions: true
     syncArchivedWorkspaceSessions: false
+    archiveCleanupEnabled: true
+    archiveCleanupDelayMinutes: 1440
+    archiveCleanupRetryMinutes: 60
+    archiveCleanupScanMs: 60000
     localWorkspaceId: ...
     serverWorkspaceId: ...
     incremental: true
@@ -124,7 +128,11 @@ C:\Users\<you>\Documents\dsh-video-sync
 | `sessionId` | 要同步的 DSH 会话 ID |
 | `additionalSessionIds` | 额外要加入同步队列的会话 ID 列表；主 `sessionId` 始终在队列中 |
 | `syncWorkspaceSessions` | 为 `true` 时自动把配置工作区下所有未归档普通会话加入同步队列；新会话无需手动加 ID |
-| `syncArchivedWorkspaceSessions` | 是否也同步工作区中已归档会话，默认 `false`；归档测试会话通常不应同步 |
+| `syncArchivedWorkspaceSessions` | 是否也同步已归档会话（包括显式主目标和额外会话），默认 `false`；归档测试会话通常不应同步 |
+| `archiveCleanupEnabled` | 本地归档后是否延迟清理服务器副本，默认 `false`；本地 profile 建议开启 |
+| `archiveCleanupDelayMinutes` | 归档后等待多久再清理服务器副本，默认 `1440`（24 小时）；`0` 表示到期立即执行 |
+| `archiveCleanupRetryMinutes` | 服务器会话运行中或清理失败后的重试间隔，默认 `60` 分钟 |
+| `archiveCleanupScanMs` | 清理队列扫描间隔，默认 `60000` 毫秒；`0` 关闭定时扫描 |
 | `localWorkspaceId` / `serverWorkspaceId` | 本地/服务器工作区 ID |
 | `serverSessionRoot` | 服务器 DSH 会话根目录 |
 | `serverSessionProjectDir` | 服务器 DSH 为工作区路径编码出的 session 子目录 |
@@ -164,6 +172,10 @@ C:\Users\<you>\Documents\dsh-video-sync
 /video-sync status
 /video-sync to-server
 /video-sync from-server
+/video-sync cleanup <sessionId>
+/video-sync cleanup list
+/video-sync cleanup cancel <sessionId>
+/video-sync resync <sessionId>
 
 /handoff send <task.json>
 /handoff list
@@ -193,7 +205,7 @@ C:\Users\<you>\Documents\dsh-video-sync
 /handoff prune-signals
 ```
 
-`status` 会输出插件版本、本地/远端大小、会话文件、触发器状态和自动同步状态。`refresh` 重新把配置的会话挂到配置的工作区。
+`status` 会输出插件版本、本地/远端大小、会话文件、触发器状态、自动同步和归档清理状态。`refresh` 重新把配置的会话挂到配置的工作区。`cleanup` 立即清理指定会话的服务器副本；`cleanup list` 查看待清理/已清理记录；`cleanup cancel` 取消尚未执行的清理；`resync` 清除服务器已清理标记和本地抑制状态，并允许下次同步恢复该会话。
 
 ## 自动同步（可选，默认关闭）
 
@@ -255,9 +267,9 @@ syncArchivedWorkspaceSessions: false
 
 - 自动发现 `localWorkspaceId` 对应工作区中所有**未归档、非 subagent** 的普通会话；
 - 新会话创建后无需手动加 ID，下一次自动同步/手动 `to-server` 就会上传并挂载到服务器工作区；
-- 已归档会话默认不同步；`syncArchivedWorkspaceSessions: true` 可包含它们；
+- 已归档会话默认不同步（包括主目标和 `additionalSessionIds`）；`syncArchivedWorkspaceSessions: true` 可包含它们；
 - `additionalSessionIds` 仍保留，用于显式加入不属于该工作区的特殊会话；
-- 服务器保留策略和手动清理控制会保护目标工作区中的所有会话（以及显式同步会话）；
+- 服务器保留策略和旧的 `.dsh-sync/delete-session` 手动清理控制会保护目标工作区中的所有会话（以及显式同步会话）；需要删除同步副本时使用下面的显式归档清理/手动清理；
 - `from-server` 会跳过服务器上不存在的会话和本地 live 会话。
 
 同步顺序：每轮先同步一次共享文件，再按主 `sessionId`、显式额外会话、工作区发现的顺序逐个上传会话快照；服务器逐个替换并挂载。某个服务器会话正在运行时只延后它自己的快照，其他会话和文件继续同步。
@@ -270,6 +282,29 @@ additionalSessionIds:
 ```
 
 修改配置后重载插件（Plugins 里禁用再启用 `include:video-generator-sync`），启动 5 秒补同步会把新会话上传并挂载；`/video-sync status` 会显示 `workspace session discovery: enabled` 和当前发现到的会话数量。
+
+## 本地归档后的延迟清理与恢复（v1.10.0）
+
+本地归档一个同步会话时：
+
+1. 该会话立即从同步队列中移除，后续自动同步、`to-server` 和 `from-server` 都不会再处理它；
+2. 如果 `archiveCleanupEnabled: true`，本地在 `.dsh-sync/archive-cleanup.json` 写入待清理记录，等待 `archiveCleanupDelayMinutes`（默认 24 小时）；
+3. 到期后本地插件通过受控触发请求服务器删除副本。服务器会话正在运行时会延后并重试，不会打断运行中的任务；空闲 live 会话会先释放再删除；
+4. 删除成功后服务器写入 `.dsh-sync/cleaned-sessions.json` 标记，本地记录 `cleaned`；此后即使本地归档状态被取消或同步状态丢失，服务器也不会被旧快照重新创建；
+5. 在延迟到期前取消归档，会自动取消待清理记录；已经清理的会话不会被自动恢复。
+
+手动操作：
+
+```text
+/video-sync cleanup <sessionId>        # 立即清理服务器副本
+/video-sync cleanup list               # 查看待清理/已清理记录
+/video-sync cleanup cancel <sessionId> # 取消尚未执行的清理
+/video-sync resync <sessionId>         # 清除服务器标记和本地抑制状态，允许重新同步
+```
+
+`resync` 会在本地会话仍处于归档状态时尝试取消归档；服务器标记清除成功后才移除本地抑制记录。清理后的会话不会在下一次自动同步中回传；需要恢复时先执行 `resync`，再运行 `/video-sync to-server`。
+
+如果服务器会话正在运行，`cleanup` 会进入重试队列并立即抑制同步；可以用 `cleanup list` 查看原因。当前服务器 `syncWorkspaceSessions: true` 时，旧的自动保留和 `.dsh-sync/delete-session` 清理仍会保护目标工作区；新的显式 `cleanup` 是专门删除同步副本的入口。
 
 ## 任务流转（Handoff）
 

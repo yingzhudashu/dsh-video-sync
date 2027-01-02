@@ -85,6 +85,18 @@ test('autoSync is off by default and numeric fields are normalized', () => {
   const workspaceCfg = configOf({ mode: 'local', syncWorkspaceSessions: 'true', syncArchivedWorkspaceSessions: true });
   assert.equal(workspaceCfg.syncWorkspaceSessions, true);
   assert.equal(workspaceCfg.syncArchivedWorkspaceSessions, true);
+  assert.equal(configOf({ mode: 'local' }).archiveCleanupEnabled, false);
+  const cleanupCfg = configOf({
+    mode: 'local',
+    archiveCleanupEnabled: 'true',
+    archiveCleanupDelayMinutes: '15',
+    archiveCleanupRetryMinutes: '5',
+    archiveCleanupScanMs: '1000',
+  });
+  assert.equal(cleanupCfg.archiveCleanupEnabled, true);
+  assert.equal(cleanupCfg.archiveCleanupDelayMinutes, 15);
+  assert.equal(cleanupCfg.archiveCleanupRetryMinutes, 5);
+  assert.equal(cleanupCfg.archiveCleanupScanMs, 1000);
 });
 
 test('additionalSessionIds are normalized into syncSessionIds', () => {

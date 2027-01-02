@@ -14,7 +14,8 @@ The main design goal is a **restart-free handoff**: installing or updating the p
 - **HMR-friendly**: plugin install/update is a profile recomposition. With the base profile's HMR enabled, no DSH process restart is needed.
 - **Optional automatic local-to-server sync (v1.6.0):** runs while the target local session is running as well as after it goes idle, including a startup catch-up and a configurable timer fallback. Files and completed-turn session snapshots are synced; it never auto-pulls. An idle live server session is released and replaced with the new snapshot; a running server session only defers the snapshot while files still sync.
 - **Multi-session queue (v1.7.0):** the primary `sessionId` plus any `additionalSessionIds` are synced as one queue. Workspace files are uploaded once per pass; each configured session snapshot is uploaded, replaced and attached in order. Auto-sync listens to every configured session, and retention/cleanup protect all of them.
-- **Workspace-wide session sync (v1.9.0):** set `syncWorkspaceSessions: true` to automatically include every non-archived ordinary session accounted by the configured workspace. New sessions join the queue without editing IDs; subagent sessions and archived sessions are excluded by default (`syncArchivedWorkspaceSessions: true` includes archived ones). Server retention and manual cleanup protect every session in the synced workspace.
+- **Workspace-wide session sync (v1.9.0):** set `syncWorkspaceSessions: true` to automatically include every non-archived ordinary session accounted by the configured workspace. New sessions join the queue without editing IDs; subagent sessions and archived sessions are excluded by default (`syncArchivedWorkspaceSessions: true` includes archived ones). Server retention and the guarded `.dsh-sync/delete-session` cleanup protect every session in the synced workspace; the explicit `/video-sync cleanup` flow in v1.10.0 is the supported way to remove a synced server copy.
+- **Archive cleanup and resync (v1.10.0):** archiving a synced local session removes it from the sync queue immediately and schedules delayed cleanup of its server copy. Cleanup is retried while the server session is running and writes a server-side marker so a stale sync cannot recreate it. `/video-sync cleanup <sessionId>` cleans immediately, `/video-sync cleanup list` / `cleanup cancel` inspect and cancel pending work, and `/video-sync resync <sessionId>` clears the marker/tombstone to allow syncing again. See [RETENTION.md](docs/RETENTION.md).
 - **Stable session display (v1.8.0/v1.8.1):** live snapshots are trimmed to the last completed `turn/end`, so a long running turn keeps the server snapshot unchanged; the server ignores trailing `session/end-seed` markers appended by resume when comparing snapshots, swaps changed sessions with an atomic rename, keeps workspace membership before releasing a live agent, and resumes the live session immediately after replacement. Rapidly changing completed turns are throttled to `liveSessionMinReplaceIntervalMs` (default 2 minutes); a local turn end refreshes once.
 - **Relocatable file links**: when a session moves between the local and server workspaces, recorded workspace paths are rewritten in both directions (Markdown links/images, `present` deliverables, tool result paths and tool arguments). The session header `cwd` and the file links stay consistent.
 - **Built-in video preview** in the Sidebar for `.mp4`, `.m4v`, `.webm`, `.mov`, `.ogv` and `.ogg`, in both Desktop and Web, using an authenticated range-capable `/api/video` route.
@@ -58,6 +59,10 @@ Local:
 /video-sync status
 /video-sync to-server
 /video-sync from-server
+/video-sync cleanup <sessionId>
+/video-sync cleanup list
+/video-sync cleanup cancel <sessionId>
+/video-sync resync <sessionId>
 ```
 
 Server:
@@ -96,6 +101,9 @@ Task handoff:
 - `to-server` — computes local and server manifests, uploads only changed files/directories once, then remaps, uploads and attaches each configured session snapshot in order. It does **not** restart the server DSH. A live but idle server session is released and replaced in-process; a running server session defers that snapshot while files and other sessions still sync.
 - `from-server` — pulls changed files/directories and each configured session back to the local workspace. A live local session is skipped; if every configured session is live locally, the command reports skipped.
 - `status` — reports local/remote workspace sizes, session presence and trigger state.
+- `cleanup <sessionId>` — immediately cleans the server copy and suppresses that session from sync until `resync`.
+- `cleanup list` / `cleanup cancel <sessionId>` — lists pending/cleaned entries or cancels a pending cleanup.
+- `resync <sessionId>` — clears the server cleanup marker and local tombstone, unarchives the local session when needed, and allows the next sync to restore it.
 
 ## Automatic sync (opt-in)
 
@@ -232,6 +240,10 @@ Defaults live in [lib/config.js](lib/config.js) and can be overridden through th
       - session-...
     syncWorkspaceSessions: true
     syncArchivedWorkspaceSessions: false
+    archiveCleanupEnabled: true
+    archiveCleanupDelayMinutes: 1440
+    archiveCleanupRetryMinutes: 60
+    archiveCleanupScanMs: 60000
     localWorkspaceId: ...
     serverWorkspaceId: ...
     incremental: true
@@ -275,7 +287,7 @@ npm test
 npm run check
 ```
 
-The 103 unit tests cover manifest hashing/diffing, empty-directory handling, non-ASCII incremental archives, session frame/path remapping, incomplete-tail and completed-turn snapshots, end-seed-aware comparison, idle live-session release, workspace session discovery, multi-session config/auto-sync targets, auto-sync triggers/guards/timers/startup/follow-up, video range serving, Client renderer registration, session retention selection/backup/deletion, handoff approval/lease/signal/executor/poller behavior, handoff retention, guarded manual session cleanup and plugin command registration. The GitHub Actions workflow runs the same tests on Node.js 24.
+The 118 unit tests cover manifest hashing/diffing, empty-directory handling, non-ASCII incremental archives, session frame/path remapping, incomplete-tail and completed-turn snapshots, end-seed-aware comparison, idle live-session release, workspace session discovery, multi-session config/auto-sync targets, auto-sync triggers/guards/timers/startup/follow-up, archive-cleanup scheduling/tombstones/resync, server cleanup markers and trigger guards, video range serving, Client renderer registration, session retention selection/backup/deletion, handoff approval/lease/signal/executor/poller behavior, handoff retention, guarded manual session cleanup and plugin command registration. The GitHub Actions workflow runs the same tests on Node.js 24.
 
 Manual integration tests against a real server are described in [docs/USAGE.md](docs/USAGE.md#测试).
 

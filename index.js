@@ -20,6 +20,17 @@ import { installSessionRetention, runSessionRetention, formatRetentionReport } f
 import { installHandoffExecutor } from './lib/handoff-executor.js';
 import { installHandoffPoller } from './lib/handoff-poller.js';
 import { installSessionCleanup } from './lib/session-cleanup.js';
+import {
+  installArchiveCleanup,
+  loadCleanupState,
+  suppressedSessionIds,
+} from './lib/archive-cleanup.js';
+import {
+  cleanupServerSession,
+  clearServerSessionCleaned,
+  isServerSessionCleaned,
+  loadServerCleanupMarkers,
+} from './lib/server-cleanup.js';
 import { disposeIdleAgent } from './lib/live-session.js';
 import {
   SPOOLS,
@@ -281,14 +292,19 @@ function configuredSessionIds(cfg) {
  * configured workspace. Subagent sessions are not independent sync targets.
  */
 export function resolveSyncSessionIds(ctx, cfg) {
-  const ids = new Set(configuredSessionIds(cfg));
+  const suppressed = suppressedSessionIds(loadCleanupState(cfg));
+  const registry = ctx.get?.('workspaceRegistry');
+  const archived = new Set(registry?.archivedSessionIds ?? []);
+  const ids = new Set(configuredSessionIds(cfg).filter((sessionId) => (
+    !suppressed.has(sessionId)
+    && (cfg.syncArchivedWorkspaceSessions === true || !archived.has(sessionId))
+  )));
   if (cfg.syncWorkspaceSessions !== true) return [...ids];
   try {
-    const registry = ctx.get?.('workspaceRegistry');
     const workspace = registry?.get?.(cfg.localWorkspaceId);
-    const archived = new Set(registry?.archivedSessionIds ?? []);
     const headers = new Map((workspace?.getSessionHeaders?.() ?? []).map((header) => [header.id, header]));
     for (const sessionId of workspace?.sessionIds ?? []) {
+      if (suppressed.has(sessionId)) continue;
       const header = headers.get(sessionId);
       if (header?.origin === 'subagent') continue;
       if (cfg.syncArchivedWorkspaceSessions !== true && archived.has(sessionId)) continue;
@@ -312,6 +328,64 @@ async function waitForTriggerGone(server, triggerPath, timeoutMs = 5000) {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   return false;
+}
+
+async function requestServerAction(cfg, payload, timeoutMs = 20000) {
+  const nonce = crypto.randomUUID();
+  const triggerPath = path.posix.join(cfg.serverRoot, '.dsh-sync', 'attach.json');
+  const ackPath = path.posix.join(cfg.serverRoot, '.dsh-sync', 'attach-result.json');
+  const body = JSON.stringify({ ...payload, nonce, time: new Date().toISOString() });
+  execFileSync('ssh', [
+    cfg.server,
+    `sudo -n tee ${shellQuote(`${triggerPath}.tmp`)} >/dev/null && sudo -n mv -f ${shellQuote(`${triggerPath}.tmp`)} ${shellQuote(triggerPath)}`,
+  ], { input: body, encoding: 'utf8' });
+  const ack = await waitForAck(cfg.server, ackPath, nonce, timeoutMs);
+  if (!ack) throw new Error('server-side video-generator-sync plugin did not acknowledge the request');
+  if (!await waitForTriggerGone(cfg.server, triggerPath)) {
+    throw new Error('server did not clear the attach trigger');
+  }
+  return ack;
+}
+
+async function requestServerCleanup(cfg, sessionId, entry) {
+  const ack = await requestServerAction(cfg, {
+    action: 'cleanup',
+    sessionId,
+    workspaceId: cfg.serverWorkspaceId,
+    reason: entry?.reason || 'cleanup',
+  });
+  if (ack.action !== 'cleanup') {
+    throw new Error('server plugin does not support cleanup requests; deploy the updated server plugin first');
+  }
+  if (!ack.ok) return { ok: false, error: ack.error || 'server cleanup failed' };
+  if (ack.deferred) return { ok: true, deferred: true, reason: ack.reason || 'server session is busy' };
+  return {
+    ok: true,
+    deleted: ack.deleted,
+    alreadyAbsent: ack.alreadyAbsent,
+    deletedAt: ack.time,
+  };
+}
+
+async function requestServerResync(cfg, sessionId) {
+  const ack = await requestServerAction(cfg, {
+    action: 'resync',
+    sessionId,
+    workspaceId: cfg.serverWorkspaceId,
+  });
+  if (ack.action !== 'resync') {
+    return { ok: false, error: 'server plugin does not support resync requests; deploy the updated server plugin first' };
+  }
+  if (!ack.ok) return { ok: false, error: ack.error || 'server resync failed' };
+  return { ok: true, cleared: ack.cleared };
+}
+
+function formatCleanupList(entries) {
+  if (!entries.length) return 'No archive cleanup entries.';
+  return entries.map((entry) => {
+    const error = entry.lastError ? `, lastError: ${entry.lastError}` : '';
+    return `- ${entry.sessionId}: ${entry.state} (${entry.reason}, due ${entry.dueAt}${error})`;
+  }).join('\n');
 }
 
 async function sessionFilesEquivalent(stagedPath, targetPath) {
@@ -1467,7 +1541,7 @@ function installServerHandoff(ctx, cfg, log) {
   return { executor };
 }
 
-function statusLocal(cfg, auto = null, handoff = null, sessionIds = null) {
+function statusLocal(cfg, auto = null, handoff = null, sessionIds = null, archiveCleanup = null) {
   const lines = [];
   const targets = Array.isArray(sessionIds) ? sessionIds : configuredSessionIds(cfg);
   lines.push(`plugin: @local/video-generator-sync ${VERSION}`);
@@ -1501,6 +1575,10 @@ function statusLocal(cfg, auto = null, handoff = null, sessionIds = null) {
   } else {
     lines.push('handoff: disabled');
   }
+  if (archiveCleanup) {
+    const cleanup = archiveCleanup.summary();
+    lines.push(`archive cleanup: ${cleanup.enabled ? 'enabled' : 'disabled'} (delay ${cleanup.delayMinutes}m, retry ${cleanup.retryMinutes}m, pending ${cleanup.pending}, cleaned ${cleanup.cleaned})`);
+  }
   try {
     const checks = targets.map((sessionId) => {
       const remote = remoteSessionFile(cfg, sessionId);
@@ -1528,6 +1606,7 @@ function createSyncGate() {
 }
 
 function applyLocal(ctx, cfg) {
+  log('local plugin active', VERSION, `autoSync=${cfg.autoSync === true}`, `archiveCleanup=${cfg.archiveCleanupEnabled === true}`);
   const gate = createSyncGate();
   let auto = null;
   if (cfg.autoSync) {
@@ -1545,12 +1624,25 @@ function applyLocal(ctx, cfg) {
   if (cleanupRegistry) {
     installSessionCleanup(ctx, cfg, cfg.localRoot, process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), cleanupRegistry, log);
   }
+  let archiveCleanup = null;
+  try {
+    archiveCleanup = installArchiveCleanup(ctx, cfg, {
+      gate,
+      cleanupServer: requestServerCleanup,
+      resyncServer: requestServerResync,
+      log,
+    });
+  } catch (error) {
+    log('archive cleanup initialization failed', String(error?.message || error));
+  }
   ctx.effect(() => ctx.commands.register({
     name: 'video-sync',
     description: 'Sync VideoGenerator workspace and session between local DSH and the server',
-    input: { hint: '[to-server|from-server|status]' },
+    input: { hint: '[to-server|from-server|status|cleanup <sessionId>|cleanup list|cleanup cancel <sessionId>|resync <sessionId>]' },
     handler: async (invocation) => {
-      const action = invocation.rawInput.trim().toLowerCase() || 'status';
+      const raw = invocation.rawInput.trim();
+      const tokens = raw ? raw.split(/\s+/) : [];
+      const action = (tokens[0] || 'status').toLowerCase();
       try {
         if (action === 'to-server') {
           const result = await gate.run(() => syncToServer(ctx, cfg));
@@ -1560,8 +1652,30 @@ function applyLocal(ctx, cfg) {
           const result = await gate.run(() => syncFromServer(ctx, cfg));
           return result.kind === 'skipped' ? { kind: 'error', text: result.text } : result;
         }
-        if (action === 'status') return { kind: 'success', text: statusLocal(cfg, auto, handoff, resolveSyncSessionIds(ctx, cfg)) };
-        return { kind: 'error', text: 'Usage: /video-sync [to-server|from-server|status]' };
+        if (action === 'status') {
+          return { kind: 'success', text: statusLocal(cfg, auto, handoff, resolveSyncSessionIds(ctx, cfg), archiveCleanup) };
+        }
+        if (action === 'cleanup') {
+          if (!archiveCleanup) return { kind: 'error', text: 'archive cleanup is unavailable; check the plugin log' };
+          const subcommand = (tokens[1] || '').toLowerCase();
+          if (subcommand === 'list') {
+            return { kind: 'success', text: formatCleanupList(archiveCleanup.listEntries()) };
+          }
+          if (subcommand === 'cancel') {
+            if (!tokens[2]) return { kind: 'error', text: 'Usage: /video-sync cleanup cancel <sessionId>' };
+            return archiveCleanup.cancelPending(tokens[2]);
+          }
+          if (!tokens[1]) {
+            return { kind: 'error', text: 'Usage: /video-sync cleanup <sessionId> | cleanup list | cleanup cancel <sessionId>' };
+          }
+          return await archiveCleanup.cleanupNow(tokens[1]);
+        }
+        if (action === 'resync') {
+          if (!archiveCleanup) return { kind: 'error', text: 'archive cleanup is unavailable; check the plugin log' };
+          if (!tokens[1]) return { kind: 'error', text: 'Usage: /video-sync resync <sessionId>' };
+          return await archiveCleanup.resync(tokens[1]);
+        }
+        return { kind: 'error', text: 'Usage: /video-sync [to-server|from-server|status|cleanup <sessionId>|cleanup list|cleanup cancel <sessionId>|resync <sessionId>]' };
       } catch (error) {
         return { kind: 'error', text: `video-sync failed: ${String(error?.message || error)}` };
       }
@@ -1598,6 +1712,11 @@ function applyServer(ctx, cfg) {
   try { fs.mkdirSync(path.dirname(triggerPath), { recursive: true }); } catch {}
   let busy = false;
   const liveReplaceAt = new Map();
+  function finishTrigger(ack) {
+    try { fs.writeFileSync(ackPath, JSON.stringify(ack, null, 2)); } catch (error) { log('ack write failed', String(error?.message || error)); }
+    try { fs.rmSync(triggerPath, { force: true }); } catch {}
+    busy = false;
+  }
   async function processTrigger() {
     if (busy || !fs.existsSync(triggerPath)) return;
     busy = true;
@@ -1611,6 +1730,42 @@ function applyServer(ctx, cfg) {
     const sessionId = payload.sessionId || cfg.sessionId;
     const workspaceId = payload.workspaceId || cfg.serverWorkspaceId;
     const ack = { ok: false, nonce: payload.nonce, sessionId, workspaceId, time: new Date().toISOString() };
+    if (payload.action === 'resync') {
+      try {
+        ack.action = 'resync';
+        ack.ok = true;
+        ack.cleared = clearServerSessionCleaned(cfg, sessionId);
+      } catch (error) {
+        ack.action = 'resync';
+        ack.ok = false;
+        ack.error = String(error?.message || error);
+      }
+      finishTrigger(ack);
+      return;
+    }
+    if (payload.action === 'cleanup') {
+      try {
+        const result = await cleanupServerSession(ctx, cfg, sessionId, { reason: payload.reason });
+        Object.assign(ack, { action: 'cleanup' }, result);
+      } catch (error) {
+        ack.action = 'cleanup';
+        ack.ok = false;
+        ack.error = String(error?.message || error);
+      }
+      finishTrigger(ack);
+      return;
+    }
+    if (isServerSessionCleaned(cfg, sessionId)) {
+      const nonce = String(payload.nonce || '');
+      if (/^[A-Za-z0-9-]+$/.test(nonce)) {
+        try { fs.rmSync(path.posix.join(cfg.serverRoot, '.dsh-sync', `session-${nonce}.zstd`), { force: true }); } catch {}
+      }
+      ack.ok = false;
+      ack.cleaned = true;
+      ack.error = 'session was cleaned; run resync before syncing it again';
+      finishTrigger(ack);
+      return;
+    }
     let stagedSession = null;
     let tempTarget = null;
     try {
@@ -1755,6 +1910,7 @@ function applyServer(ctx, cfg) {
     ...(registry.get(cfg.serverWorkspaceId)?.sessionIds ?? []),
   ]);
   for (const sessionId of initialIds) {
+    if (isServerSessionCleaned(cfg, sessionId)) continue;
     if (!fs.existsSync(remoteSessionFile(cfg, sessionId))) continue;
     attachWithRetry(registry, cfg.serverWorkspaceId, sessionId).catch((error) => log('initial attach skipped', sessionId, String(error?.message || error)));
   }
@@ -1772,6 +1928,9 @@ function applyServer(ctx, cfg) {
         if (action === 'refresh') {
           const attached = [];
           for (const sessionId of configuredSessionIds(cfg)) {
+            if (isServerSessionCleaned(cfg, sessionId)) {
+              throw new Error(`session was cleaned and is waiting for resync: ${sessionId}`);
+            }
             await attachWithRetry(registry, cfg.serverWorkspaceId, sessionId);
             attached.push(sessionId);
           }
@@ -1792,7 +1951,8 @@ function applyServer(ctx, cfg) {
             return `- ${sessionId}: attached=${ws?.sessionIds?.includes(sessionId) ? 'yes' : 'no'}, live=${sessionLive ? sessionLive.status : 'cold'}`;
           }).join('\n');
           const workspaceSync = cfg.syncWorkspaceSessions === true ? 'enabled (all non-archived workspace sessions)' : 'disabled';
-          return { kind: 'success', text: `plugin: @local/video-generator-sync ${VERSION}\nworkspace: ${ws?.title || cfg.serverWorkspaceId}\nsession: ${cfg.sessionId}\nattached: ${ws?.sessionIds?.includes(cfg.sessionId) ? 'yes' : 'no'}\nsession live: ${live ? live.status : 'cold'}\nworkspace sync: ${workspaceSync}\nconfigured sessions:\n${sessionLines}\nserver root: ${cfg.serverRoot}\nsession retention: ${retention}\nhandoff: ${handoffText}` };
+          const cleanedMarkers = Object.keys(loadServerCleanupMarkers(cfg).sessions).length;
+          return { kind: 'success', text: `plugin: @local/video-generator-sync ${VERSION}\nworkspace: ${ws?.title || cfg.serverWorkspaceId}\nsession: ${cfg.sessionId}\nattached: ${ws?.sessionIds?.includes(cfg.sessionId) ? 'yes' : 'no'}\nsession live: ${live ? live.status : 'cold'}\nworkspace sync: ${workspaceSync}\nconfigured sessions:\n${sessionLines}\nserver root: ${cfg.serverRoot}\nsession retention: ${retention}\ncleaned session markers: ${cleanedMarkers}\nhandoff: ${handoffText}` };
         }
         if (action === 'prune' || action === 'prune-dry') {
           const report = await runSessionRetention({
