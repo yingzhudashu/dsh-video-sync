@@ -244,6 +244,10 @@
 - 手动清理真实端到端验收（合成会话 `session-e2e-manual-20270102-2308`）：
   - `cleanupNow` 返回成功，本地状态 `cleaned`，服务器标记存在，同步队列为空；
   - `resync` 返回成功，服务器标记清除，同步队列恢复包含该会话。
+- 真实删除路径验收（合成会话 `session-e2e-delete-20270102-2312`，由真实会话复制并重映射 header，未修改真实会话）：
+  - 通过 replace trigger 导入后服务器工作区为 6 个会话；
+  - cleanup trigger 调用 `workspaceRegistry.deleteSession`，返回 `deleted` 包含该合成会话，工作区回到 5 个会话，会话文件不存在，标记写入；
+  - resync 清除标记；真实 5 个会话均保留，DSH MainPID `3468564`、`NRestarts=0`、active。
 - 复测后服务器“视频制作”工作区仍为 5 个真实会话，MainPID `3468564`、`NRestarts=0`、active。
 - 单元测试 **121 项通过**；`npm run check` 通过。
 
