@@ -1,12 +1,12 @@
-# 验收报告（2027-01-01）
+# 验收报告（2027-01-01 至 2027-01-02）
 
 ## 结论
 
-本轮对 `@local/video-generator-sync` v1.5.0 做了单元测试、静态检查、服务器/本地真实运行环境检查和双向任务流转端到端验收；v1.5.1/v1.5.2 补充了测试会话清理、冷启动修复与延迟去重；v1.6.0 补充了运行中自动同步、空闲 live 服务器会话替换与 Unicode 增量归档修复；v1.7.0 补充了多会话同步队列；v1.8.0/v1.8.1 补充了会话显示稳定性与回合边界完整性优化；v1.9.0 补充了工作区级会话自动同步。**所有验收项通过，未发现阻塞性缺陷。**
+本轮对 `@local/video-generator-sync` v1.5.0 做了单元测试、静态检查、服务器/本地真实运行环境检查和双向任务流转端到端验收；v1.5.1/v1.5.2 补充了测试会话清理、冷启动修复与延迟去重；v1.6.0 补充了运行中自动同步、空闲 live 服务器会话替换与 Unicode 增量归档修复；v1.7.0 补充了多会话同步队列；v1.8.0/v1.8.1 补充了会话显示稳定性与回合边界完整性优化；v1.9.0 补充了工作区级会话自动同步；v1.10.0 补充了本地归档后的服务器副本延迟清理、手动清理与 resync 防回传。**所有验收项通过，未发现阻塞性缺陷。**
 
-- 单元测试：**103 项通过**（`npm test`）。
+- 单元测试：**119 项通过**（`npm test`）。
 - 语法检查：`npm run check` 通过。
-- 服务器插件：`1.9.0`，`deepseekharness.service` active，MainPID `3468564`，`NRestarts=0`。
+- 服务器插件：`1.10.0`，`deepseekharness.service` active，MainPID `3468564`，`NRestarts=0`。
 - 本地插件：`include:video-generator-sync` enabled / active。
 - 任务流转：本地→服务器、服务器→本地、附件、产物、审批自动放行、重载接管、取消、重发信号均已实测。
 - 主同步会话与任务会话保持独立；任务会话不覆盖主会话。
@@ -209,6 +209,30 @@
 - 服务器插件 `1.9.0`，`sessionController=true agents=true`，active，MainPID `3468564`，`NRestarts=0`。
 - 单元测试 103 项通过；`npm run check` 通过。
 
+## v1.10.0 补充验收：本地归档清理、手动清理与防回传
+
+### 规则
+
+- 本地归档同步会话后，该会话立即从同步队列移除；`archiveCleanupEnabled: true` 时写入 `<localRoot>/.dsh-sync/archive-cleanup.json`，默认延迟 24 小时清理服务器副本。
+- 插件激活时对账已有归档会话；升级前已归档的同步会话也会进入延迟清理队列。
+- 服务器清理通过受控 trigger 执行；running 会话延后重试，idle live 会话先释放，冷会话直接删除并清理投影缓存。
+- 删除成功后写入服务器 `.dsh-sync/cleaned-sessions.json`；旧的 replace/attach trigger 会被拒绝并清理暂存快照，避免下一次同步重新创建。
+- 本地手动命令：`/video-sync cleanup <sessionId>`、`cleanup list`、`cleanup cancel <sessionId>`、`resync <sessionId>`。
+- `resync` 先清除服务器标记，必要时取消本地归档，再移除本地抑制记录。
+
+### 真实验收（2027-01-02 22:09–22:17）
+
+- 服务器插件热重载到 `1.10.0`：`server plugin active 1.10.0 sessionController=true agents=true`；`deepseekharness.service` active，MainPID `3468564`，`NRestarts=0`，未重启 DSH。
+- 本地插件重载到 `1.10.0`：日志 `local plugin active 1.10.0 autoSync=true archiveCleanup=true`。
+- 本地已归档的同步会话 `session-ea30e1b8-...` 被启动对账发现：日志 `archive cleanup scheduled existing 1`，状态为 `pending`，`dueAt=2027-01-03T14:15:23.512Z`；其他工作区归档会话未被加入队列。
+- 服务器真实清理协议（使用不存在的合成会话 `session-cleanup-smoke-20270102-2212`，未触碰真实会话）：
+  - cleanup trigger 返回 `ok: true, action: cleanup, alreadyAbsent: true`；
+  - `.dsh-sync/cleaned-sessions.json` 写入对应标记；
+  - 已清理标记存在时，replace trigger 返回 `ok: false, cleaned: true, error: session was cleaned; run resync before syncing it again`，暂存快照被删除；
+  - resync trigger 返回 `ok: true, action: resync, cleared: true`，标记清空。
+- 真实服务器“视频制作”工作区仍为 5 个会话，未删除任何真实会话；合成会话标记最终为空。
+- 单元测试 119 项通过；`npm run check` 通过。
+
 ## v1.8.0 补充验收：传送→显示的稳定性优化
 
 ### 根因
@@ -243,4 +267,4 @@
 
 ## 最终判定
 
-**通过。** v1.5.0 的任务流转、审批自动放行、附件/产物回传、重载接管、取消、重发幂等和保留策略均通过验收；v1.5.1/v1.5.2 的测试会话清理、冷启动修复与延迟去重通过验收；v1.6.0 的运行中同步、空闲 live 服务器会话替换与 Unicode 增量归档通过真实验收；v1.7.0 的多会话同步队列通过真实验收；v1.8.0/v1.8.1 的传送→显示稳定性与回合边界完整性通过真实验收；v1.9.0 的工作区级会话自动同步通过真实验收；103 项单元测试与真实端到端测试通过。已记录的边界条件均有明确处理和操作方式，不构成阻塞问题。
+**通过。** v1.5.0 的任务流转、审批自动放行、附件/产物回传、重载接管、取消、重发幂等和保留策略均通过验收；v1.5.1/v1.5.2 的测试会话清理、冷启动修复与延迟去重通过验收；v1.6.0 的运行中同步、空闲 live 服务器会话替换与 Unicode 增量归档通过真实验收；v1.7.0 的多会话同步队列通过真实验收；v1.8.0/v1.8.1 的传送→显示稳定性与回合边界完整性通过真实验收；v1.9.0 的工作区级会话自动同步通过真实验收；v1.10.0 的本地归档延迟清理、手动清理、已清理标记与 resync 防回传通过真实验收；119 项单元测试与真实端到端测试通过。已记录的边界条件均有明确处理和操作方式，不构成阻塞问题。
