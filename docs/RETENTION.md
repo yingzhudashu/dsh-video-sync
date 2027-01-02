@@ -117,6 +117,7 @@
 服务器保留策略不会删除同步工作区中的会话；当本地归档一个同步会话时，使用单独的显式清理流程：
 
 - 本地归档事件 `workspace/session-archived` 会立即把会话从同步队列移除，并写入本地 `<localRoot>/.dsh-sync/archive-cleanup.json`；
+- 插件激活时也会扫描当前工作区中已经归档的同步会话，把尚未记录的历史归档按相同延迟加入队列；
 - 待清理记录包含 `reason=archive`、`archivedAt`、`dueAt` 和重试状态；默认等待 `archiveCleanupDelayMinutes: 1440`（24 小时）；
 - 到期后本地插件通过 `.dsh-sync/attach.json` 的受控触发请求服务器删除副本；同一同步 gate 串行化，避免与正在进行的快照替换冲突；
 - 服务器会话 running 时只延后并重试，不打断；idle live 会话先释放再删除；冷会话直接通过 `workspaceRegistry.deleteSession` 删除，并清理投影缓存；

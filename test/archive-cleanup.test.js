@@ -19,7 +19,7 @@ function makeTimers() {
   };
 }
 
-function makeEnv() {
+function makeEnv({ archived = [] } = {}) {
   const localRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-video-sync-archive-cleanup-'));
   const workspace = {
     id: 'workspace-local',
@@ -32,7 +32,7 @@ function makeEnv() {
     ],
   };
   const registry = {
-    archivedSessionIds: [],
+    archivedSessionIds: [...archived],
     get: (id) => (id === 'workspace-local' ? workspace : undefined),
     async unarchiveSession(sessionId) {
       this.archivedSessionIds = this.archivedSessionIds.filter((id) => id !== sessionId);
@@ -241,6 +241,20 @@ test('cleanup state is persisted in the workspace sync directory', () => {
     env.emit('workspace/session-archived', { sessionId: 'session-a' });
     assert.equal(fs.existsSync(cleanupStatePath(env.cfg)), true);
     assert.equal(loadCleanupState(env.cfg).sessions['session-a'].state, 'pending');
+  } finally {
+    env.dispose();
+  }
+});
+
+test('existing archived synced sessions are scheduled when the plugin activates', () => {
+  const env = makeEnv({ archived: ['session-a', 'session-unrelated'] });
+  try {
+    const state = loadCleanupState(env.cfg);
+    assert.equal(state.sessions['session-a'].state, 'pending');
+    assert.equal(state.sessions['session-a'].reason, 'archive');
+    assert.equal(state.sessions['session-unrelated'], undefined);
+    assert.deepEqual(resolveSyncSessionIds({ get: (key) => (key === 'workspaceRegistry' ? env.registry : undefined) }, env.cfg), ['session-main', 'session-b']);
+    assert.equal(env.cleanup.summary().pending, 1);
   } finally {
     env.dispose();
   }
